@@ -56,9 +56,24 @@ class ReceiptParserTest {
         assertEquals("M-and-S", ReceiptName.cleanShop("M&S"))
     }
 
-    @Test fun homeStream() {
+    @Test fun streamsAndReportNames() {
         assertEquals(Stream.HOME, Stream.fromFolder("Home"))
-        assertEquals("Home_2026-01_January_Home_Report.pdf", ReportBuilder.reportName(Stream.HOME, java.time.YearMonth.of(2026, 1)))
-        assertEquals("CorpV3_2026-01_January_Scan_Report.pdf", ReportBuilder.reportName(Stream.SCAN, java.time.YearMonth.of(2026, 1)))
+        assertEquals(Stream.SELF, Stream.fromFolder("SelfAssessment"))
+        val jan = ReportBuilder.month(java.time.YearMonth.of(2026, 1))
+        assertEquals("Home_2026-01_January_Report.pdf", ReportBuilder.reportName(Stream.HOME, jan))
+        assertEquals("CorpV3_2026-01_January_Scan_Report.pdf", ReportBuilder.reportName(Stream.SCAN, jan))
+        assertEquals("CorpV3_2026-01_January_Claim_Report.pdf", ReportBuilder.reportName(Stream.CLAIM, jan))
+    }
+
+    @Test fun taxYears() {
+        val ty = ReportBuilder.taxYear(2025)
+        assertEquals("SelfAssessment_TaxYear_2025-26_Report.pdf", ReportBuilder.reportName(Stream.SELF, ty))
+        assertEquals(LocalDate.of(2025, 4, 6), ty.start)
+        assertEquals(LocalDate.of(2026, 4, 5), ty.end)
+        assertEquals(13, ty.months.size)   // April 2025 .. April 2026 folders
+        assertEquals("TaxYear_2008-09", ReportBuilder.taxYear(2008).tag)
+        assertEquals(2025, ReportBuilder.currentTaxYearStart(LocalDate.of(2026, 4, 5)))
+        assertEquals(2026, ReportBuilder.currentTaxYearStart(LocalDate.of(2026, 4, 6)))
+        assertEquals(2026, ReportBuilder.currentTaxYearStart(LocalDate.of(2026, 12, 14)))
     }
 }

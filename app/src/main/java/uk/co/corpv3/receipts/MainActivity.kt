@@ -71,11 +71,50 @@ val WarnBg = Color(0xFFFFF1DC)
 val WarnFg = Color(0xFFB25A00)
 val OkGreen = Color(0xFF1B8A3A)
 val HomePurple = Color(0xFF7B3FC4)
+val SelfTeal = Color(0xFF00897B)
 
 fun Stream.color() = when (this) {
     Stream.SCAN -> ScanBlue
     Stream.CLAIM -> ClaimOrange
     Stream.HOME -> HomePurple
+    Stream.SELF -> SelfTeal
+}
+
+/** Two-by-two coloured picker for the four receipt types. */
+@Composable
+fun StreamPicker(selected: Stream, onSelect: (Stream) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Stream.entries.chunked(2).forEach { row ->
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                row.forEach { s ->
+                    val sel = s == selected
+                    Box(Modifier.weight(1f).height(58.dp).clip(RoundedCornerShape(12.dp))
+                        .background(if (sel) s.color() else Color.White)
+                        .border(2.dp, s.color(), RoundedCornerShape(12.dp))
+                        .clickable { onSelect(s) }, contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(s.title, color = if (sel) Color.White else s.color(), fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1)
+                            Text(s.subtitle, color = if (sel) Color.White else s.color(), fontSize = 11.sp, maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun WideButton(stream: Stream, emoji: String, modifier: Modifier, onClick: () -> Unit) {
+    Row(modifier.height(84.dp).clip(RoundedCornerShape(20.dp)).background(stream.color())
+        .clickable(onClick = onClick).padding(horizontal = 14.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(emoji, fontSize = 30.sp)
+        Spacer(Modifier.width(10.dp))
+        Column {
+            Text(stream.title, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold, lineHeight = 20.sp)
+            Text(stream.subtitle, color = Color.White.copy(alpha = 0.9f), fontSize = 12.sp)
+        }
+    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -178,7 +217,7 @@ fun App() {
                 ConfirmScreen(d,
                     onCancel = { draft = null; screen = Screen.HOME },
                     onSave = { final, again ->
-                        val amount = final.amount.replace(',', '.').replace("£", "").trim().toBigDecimal()
+                        val amount = final.amount.replace(',', '.').replace("£", "").trim().ifBlank { "0" }.toBigDecimal()
                         val f = store.saveReceipt(final.stream, final.date, final.shop, amount, final.pdf)
                         final.pdf.delete()
                         UploadWorker.kick(ctx)
@@ -263,21 +302,15 @@ fun HomeScreen(store: Store, onScan: (Stream) -> Unit, onReport: () -> Unit, onS
                 }
             }
             item {
-                Row(Modifier.fillMaxWidth().height(80.dp).clip(RoundedCornerShape(20.dp)).background(Stream.HOME.color())
-                    .clickable { onScan(Stream.HOME) }.padding(horizontal = 20.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Text("🏠", fontSize = 34.sp)
-                    Spacer(Modifier.width(14.dp))
-                    Column {
-                        Text("Home", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
-                        Text("Home expenses – kept separate from the company", color = Color.White.copy(alpha = 0.9f), fontSize = 13.sp)
-                    }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    WideButton(Stream.HOME, "🏠", Modifier.weight(1f)) { onScan(Stream.HOME) }
+                    WideButton(Stream.SELF, "📑", Modifier.weight(1f)) { onScan(Stream.SELF) }
                 }
             }
             item {
                 Button(onClick = onReport, Modifier.fillMaxWidth().height(60.dp), shape = RoundedCornerShape(16.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF14203C))) {
-                    Text("📄  Monthly report", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                    Text("📄  Reports", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
             item {
@@ -291,7 +324,7 @@ fun HomeScreen(store: Store, onScan: (Stream) -> Unit, onReport: () -> Unit, onS
             }
             item { Text("Recent receipts", fontWeight = FontWeight.Bold, fontSize = 16.sp) }
             if (receipts.isEmpty()) item {
-                Text("Nothing yet. Tap Scan (company card), Claim (personal card) or Home (home expenses) to photograph your first receipt.",
+                Text("Nothing yet. Tap Scan (company card), Claim (personal card), Home (home expenses) or Self Assessment (tax documents) to photograph your first receipt.",
                     color = Color.Gray)
             }
             items(receipts, key = { it.file.absolutePath }) { r ->
@@ -370,7 +403,9 @@ fun ConfirmScreen(d: Draft, onCancel: () -> Unit, onSave: (Draft, Boolean) -> Un
     val dmy = remember { DateTimeFormatter.ofPattern("EEE dd MMM yyyy", Locale.UK) }
 
     val amountValue = amount.replace(',', '.').replace("£", "").trim().toBigDecimalOrNull()
-    val amountOk = amountValue != null && amountValue > BigDecimal.ZERO
+    val isSelf = stream == Stream.SELF
+    val amountOk = if (isSelf) amount.isBlank() || (amountValue != null && amountValue >= BigDecimal.ZERO)
+        else amountValue != null && amountValue > BigDecimal.ZERO
     val shopOk = shop.isNotBlank()
     val fileName = "${ReceiptName.base(date, shop.ifBlank { "Receipt" }, amountValue ?: BigDecimal.ZERO)}.pdf"
 
@@ -392,20 +427,7 @@ fun ConfirmScreen(d: Draft, onCancel: () -> Unit, onSave: (Draft, Boolean) -> Un
                         .background(Color(0xFFEDEFF3)))
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Stream.entries.forEach { s ->
-                    val sel = s == stream
-                    Box(Modifier.weight(1f).height(58.dp).clip(RoundedCornerShape(12.dp))
-                        .background(if (sel) s.color() else Color.White)
-                        .border(2.dp, s.color(), RoundedCornerShape(12.dp))
-                        .clickable { stream = s }, contentAlignment = Alignment.Center) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(s.title, color = if (sel) Color.White else s.color(), fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                            Text(s.subtitle, color = if (sel) Color.White else s.color(), fontSize = 11.sp, maxLines = 1)
-                        }
-                    }
-                }
-            }
+            StreamPicker(stream) { stream = it }
 
             // Date - highlighted when it couldn't be read
             val dateWarn = !d.dateFound && !dateTouched
@@ -418,12 +440,12 @@ fun ConfirmScreen(d: Draft, onCancel: () -> Unit, onSave: (Draft, Boolean) -> Un
                 if (dateWarn) Text("Couldn't read the date – tap to pick the right one", color = WarnFg, fontSize = 13.sp)
             }
 
-            OutlinedTextField(value = shop, onValueChange = { shop = it }, label = { Text("Shop / supplier") },
+            OutlinedTextField(value = shop, onValueChange = { shop = it }, label = { Text(if (isSelf) "Document / from (e.g. P60 Employer)" else "Shop / supplier") },
                 singleLine = true, modifier = Modifier.fillMaxWidth(),
                 isError = !shopOk,
                 supportingText = { if (!d.shopFound && shop.isBlank()) Text("Couldn't read the shop name – please type it") })
 
-            OutlinedTextField(value = amount, onValueChange = { amount = it }, label = { Text("Amount (£)") },
+            OutlinedTextField(value = amount, onValueChange = { amount = it }, label = { Text(if (isSelf) "Amount (£) – optional" else "Amount (£)") },
                 singleLine = true, modifier = Modifier.fillMaxWidth(), prefix = { Text("£ ") },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                 isError = !amountOk,
@@ -455,9 +477,12 @@ fun ConfirmScreen(d: Draft, onCancel: () -> Unit, onSave: (Draft, Boolean) -> Un
 fun ReportScreen(store: Store, onBack: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    val months = remember { (0 until 24).map { YearMonth.now().minusMonths(it.toLong()) } }
-    var month by remember { mutableStateOf(YearMonth.now()) }
+    val monthPeriods = remember { (0 until 24).map { ReportBuilder.month(YearMonth.now().minusMonths(it.toLong())) } }
+    val taxYears = remember { (0 until 6).map { ReportBuilder.taxYear(ReportBuilder.currentTaxYearStart() - it) } }
     var stream by remember { mutableStateOf(Stream.SCAN) }
+    val periods = if (stream == Stream.SELF) taxYears else monthPeriods
+    var period by remember { mutableStateOf(monthPeriods.first()) }
+    if (period !in periods) period = periods.first()
     var menuOpen by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf<String?>(null) }
     var report by remember { mutableStateOf<ReportBuilder.Report?>(null) }
@@ -474,38 +499,25 @@ fun ReportScreen(store: Store, onBack: () -> Unit) {
     }
 
     Scaffold(topBar = {
-        TopAppBar(title = { Text("Monthly report") },
+        TopAppBar(title = { Text("Reports") },
             navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Back") } })
     }) { pad ->
         Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
 
-            Text("1. Choose the month", fontWeight = FontWeight.Bold)
+            Text("1. Choose the type", fontWeight = FontWeight.Bold)
+            StreamPicker(stream) { stream = it; report = null; error = null }
+
+            Text(if (stream == Stream.SELF) "2. Choose the tax year" else "2. Choose the month", fontWeight = FontWeight.Bold)
             Box {
-                OutlinedButton(onClick = { menuOpen = true }, Modifier.fillMaxWidth().height(56.dp),
+                OutlinedButton(onClick = { menuOpen = true }, Modifier.fillMaxWidth().heightIn(min = 56.dp),
                     shape = RoundedCornerShape(12.dp)) {
-                    Text("📅  " + ReportBuilder.monthLabel(month) + "   ▾", fontSize = 18.sp)
+                    Text("📅  " + period.label + "   ▾", fontSize = 17.sp, textAlign = TextAlign.Center)
                 }
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                    months.forEach { m ->
-                        DropdownMenuItem(text = { Text(ReportBuilder.monthLabel(m), fontSize = 17.sp) },
-                            onClick = { month = m; menuOpen = false; report = null; error = null })
-                    }
-                }
-            }
-
-            Text("2. Choose the type", fontWeight = FontWeight.Bold)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Stream.entries.forEach { s ->
-                    val sel = s == stream
-                    Box(Modifier.weight(1f).height(58.dp).clip(RoundedCornerShape(12.dp))
-                        .background(if (sel) s.color() else Color.White)
-                        .border(2.dp, s.color(), RoundedCornerShape(12.dp))
-                        .clickable { stream = s; report = null; error = null }, contentAlignment = Alignment.Center) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(s.title, color = if (sel) Color.White else s.color(), fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                            Text(s.subtitle, color = if (sel) Color.White else s.color(), fontSize = 11.sp, maxLines = 1)
-                        }
+                    periods.forEach { p ->
+                        DropdownMenuItem(text = { Text(p.label, fontSize = 16.sp) },
+                            onClick = { period = p; menuOpen = false; report = null; error = null })
                     }
                 }
             }
@@ -515,7 +527,7 @@ fun ReportScreen(store: Store, onBack: () -> Unit) {
                 scope.launch {
                     try {
                         report = withContext(Dispatchers.IO) {
-                            ReportBuilder(ctx).build(stream, month) { msg -> scope.launch { progress = msg } }
+                            ReportBuilder(ctx).build(stream, period) { msg -> scope.launch { progress = msg } }
                         }
                     } catch (e: Exception) { error = e.message ?: "Something went wrong" }
                     progress = null
@@ -535,7 +547,7 @@ fun ReportScreen(store: Store, onBack: () -> Unit) {
                 Card(colors = CardDefaults.cardColors(containerColor = Color.White), modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("✅ Report ready", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                        Text("${r.stream.title} · ${ReportBuilder.monthLabel(r.month)}")
+                        Text("${r.stream.title} · ${r.period.label}")
                         Text("${r.count} receipts · Total £${ReceiptName.amountText(r.total)}", fontSize = 20.sp, fontWeight = FontWeight.Bold)
                         Text(r.file.name, fontSize = 12.sp, color = Color.Gray)
                         if (r.offline) Text("Couldn't reach Google Drive, so this only includes receipts on this phone.", color = WarnFg, fontSize = 13.sp)

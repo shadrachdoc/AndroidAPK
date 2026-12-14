@@ -27,44 +27,68 @@ class ReportBuilder(context: Context) {
     data class Report(
         val file: File,
         val stream: Stream,
-        val month: YearMonth,
+        val period: Period,
         val count: Int,
         val total: BigDecimal,
         val offline: Boolean,
     )
 
+    /** A calendar month, or a UK tax year (6 April - 5 April) for Self Assessment. */
+    data class Period(val label: String, val months: List<YearMonth>, val start: LocalDate, val end: LocalDate, val tag: String)
+
     companion object {
         fun monthLabel(ym: YearMonth) = ym.month.getDisplayName(TextStyle.FULL, Locale.UK) + " " + ym.year
-        fun reportName(stream: Stream, ym: YearMonth) =
-            (if (stream == Stream.HOME) "Home" else "CorpV3") +
-                "_${ym}_${ym.month.getDisplayName(TextStyle.FULL, Locale.UK)}_${stream.folder}_Report.pdf"
+
+        fun month(ym: YearMonth) = Period(monthLabel(ym), listOf(ym), ym.atDay(1), ym.atEndOfMonth(),
+            "${ym}_${ym.month.getDisplayName(TextStyle.FULL, Locale.UK)}")
+
+        fun taxYear(startYear: Int): Period {
+            val short = "$startYear-${(startYear + 1) % 100}".let { if ((startYear + 1) % 100 < 10) "$startYear-0${(startYear + 1) % 100}" else it }
+            return Period(
+                "Tax year $short (6 Apr $startYear – 5 Apr ${startYear + 1})",
+                (0..12).map { YearMonth.of(startYear, 4).plusMonths(it.toLong()) },
+                LocalDate.of(startYear, 4, 6), LocalDate.of(startYear + 1, 4, 5), "TaxYear_$short",
+            )
+        }
+
+        fun currentTaxYearStart(today: LocalDate = LocalDate.now()) =
+            if (today.isBefore(LocalDate.of(today.year, 4, 6))) today.year - 1 else today.year
+
+        fun reportName(stream: Stream, p: Period) = when (stream) {
+            Stream.HOME -> "Home_${p.tag}_Report.pdf"
+            Stream.SELF -> "SelfAssessment_${p.tag}_Report.pdf"
+            else -> "CorpV3_${p.tag}_${stream.folder}_Report.pdf"
+        }
     }
 
-    /** Collects the month's receipts (from Drive when connected, so both phones are included), merges them, adds the summary page. */
-    fun build(stream: Stream, ym: YearMonth, progress: (String) -> Unit): Report {
-        val items = LinkedHashMap<String, File>()   // file name -> local file
+    /** Collects the period's receipts (from Drive when connected, so both phones are included), merges them, adds the summary page. */
+    fun build(stream: Stream, period: Period, progress: (String) -> Unit): Report {
+        val items = LinkedHashMap<String, File>()   // "yyyy-MM/file name" -> local file
         var offline = false
 
-        val local = store.localMonth(stream, ym).associateBy { it.name }
+        val local = period.months.flatMap { ym -> store.localMonth(stream, ym).map { "$ym/${it.name}" to it } }.toMap()
 
         if (store.driveConfigured) {
             try {
                 progress("Checking Google Drive…")
                 val client = DriveClient(store.driveUrl, store.driveKey)
-                val remote = client.list(listOf(stream.folder, ym.toString()))
-                    .filter { it.name.endsWith(".pdf", true) }
-                val cacheDir = File(ctx.cacheDir, "drive/${stream.folder}/$ym")
-                remote.forEachIndexed { i, r ->
-                    val mine = local[r.name]
-                    if (mine != null && store.isUploaded(mine)) {
-                        items[r.name] = mine
-                    } else {
-                        val cached = File(cacheDir, r.name)
-                        if (!cached.exists() || cached.length() == 0L) {
-                            progress("Downloading receipt ${i + 1} of ${remote.size}…")
-                            client.download(r.id, cached)
+                for (ym in period.months) {
+                    val remote = client.list(listOf(stream.folder, ym.toString()))
+                        .filter { it.name.endsWith(".pdf", true) }
+                    val cacheDir = File(ctx.cacheDir, "drive/${stream.folder}/$ym")
+                    remote.forEachIndexed { i, r ->
+                        val key = "$ym/${r.name}"
+                        val mine = local[key]
+                        if (mine != null && store.isUploaded(mine)) {
+                            items[key] = mine
+                        } else {
+                            val cached = File(cacheDir, r.name)
+                            if (!cached.exists() || cached.length() == 0L) {
+                                progress("Downloading ${monthLabel(ym)}: ${i + 1} of ${remote.size}…")
+                                client.download(r.id, cached)
+                            }
+                            items[key] = cached
                         }
-                        items[r.name] = cached
                     }
                 }
             } catch (e: IOException) {
@@ -73,23 +97,25 @@ class ReportBuilder(context: Context) {
             }
         }
         // Receipts on this phone that haven't reached Drive yet (or no Drive / offline)
-        local.forEach { (name, f) -> if (name !in items) items[name] = f }
+        local.forEach { (key, f) -> if (key !in items) items[key] = f }
 
-        val list = items.mapNotNull { (name, f) ->
+        val list = items.mapNotNull { (key, f) ->
+            val name = key.substringAfter('/')
             ReceiptName.parse(name)?.let { Item(it.date, it.shop, it.amount, name, f) }
-        }.sortedWith(compareBy({ it.date }, { it.name }))
+        }.filter { !it.date.isBefore(period.start) && !it.date.isAfter(period.end) }
+            .sortedWith(compareBy({ it.date }, { it.name }))
 
         if (list.isEmpty()) {
-            throw IOException("No ${stream.title} receipts found for ${monthLabel(ym)}.")
+            throw IOException("No ${stream.title} receipts found for ${period.label}.")
         }
 
         progress("Building the PDF…")
         val total = list.fold(BigDecimal.ZERO) { a, it -> a + it.amount }
         val outDir = File(ctx.cacheDir, "reports").apply { mkdirs() }
         val summary = File(outDir, "summary.pdf")
-        writeSummary(summary, stream, ym, list, total)
+        writeSummary(summary, stream, period, list, total)
 
-        val out = File(outDir, reportName(stream, ym))
+        val out = File(outDir, reportName(stream, period))
         PDFBoxResourceLoader.init(ctx)
         val merger = PDFMergerUtility()
         list.forEach { merger.addSource(it.file) }
@@ -98,10 +124,10 @@ class ReportBuilder(context: Context) {
         merger.mergeDocuments(MemoryUsageSetting.setupTempFileOnly())
         summary.delete()
 
-        return Report(out, stream, ym, list.size, total, offline)
+        return Report(out, stream, period, list.size, total, offline)
     }
 
-    private fun writeSummary(dest: File, stream: Stream, ym: YearMonth, items: List<Item>, total: BigDecimal) {
+    private fun writeSummary(dest: File, stream: Stream, period: Period, items: List<Item>, total: BigDecimal) {
         val doc = PdfDocument()
         val w = 595; val h = 842; val margin = 48f
         val title = Paint().apply { color = Color.rgb(20, 30, 60); textSize = 20f; typeface = Typeface.DEFAULT_BOLD; isAntiAlias = true }
@@ -113,6 +139,7 @@ class ReportBuilder(context: Context) {
             Stream.SCAN -> Color.rgb(30, 79, 216)
             Stream.CLAIM -> Color.rgb(230, 120, 0)
             Stream.HOME -> Color.rgb(123, 63, 196)
+            Stream.SELF -> Color.rgb(0, 137, 123)
         } }
         val zebra = Paint().apply { color = Color.rgb(242, 244, 248) }
         val line = Paint().apply { color = Color.GRAY; strokeWidth = 1f }
@@ -131,11 +158,14 @@ class ReportBuilder(context: Context) {
             val c = page!!.canvas
             y = margin
             if (pageNo == 1) {
-                val heading = if (stream == Stream.HOME) "Home expenses summary"
-                    else "CorpV3 Ltd – ${stream.title} summary (${stream.subtitle.lowercase()})"
+                val heading = when (stream) {
+                    Stream.HOME -> "Home expenses summary"
+                    Stream.SELF -> "Self Assessment documents summary"
+                    else -> "CorpV3 Ltd – ${stream.title} summary (${stream.subtitle.lowercase()})"
+                }
                 c.drawText(heading, margin, y + 14, title)
                 y += 34
-                c.drawText("Month: ${monthLabel(ym)}    Receipts: ${items.size}    " +
+                c.drawText("${period.label}    Items: ${items.size}    " +
                     "Generated: ${LocalDateTime.now().format(DateTimeFormatter.ofPattern("dd MMM yyyy HH:mm", Locale.UK))}",
                     margin, y, sub)
                 y += 18
@@ -143,7 +173,7 @@ class ReportBuilder(context: Context) {
             c.drawRect(margin, y, w - margin, y + rowH, band)
             c.drawText("#", colNo, y + 14, head)
             c.drawText("Date", colDate, y + 14, head)
-            c.drawText("Shop / supplier", colShop, y + 14, head)
+            c.drawText(if (stream == Stream.SELF) "Document / from" else "Shop / supplier", colShop, y + 14, head)
             head.textAlign = Paint.Align.RIGHT
             c.drawText("Amount", colAmt, y + 14, head)
             head.textAlign = Paint.Align.LEFT

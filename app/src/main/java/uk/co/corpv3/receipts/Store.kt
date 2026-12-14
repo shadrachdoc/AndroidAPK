@@ -8,11 +8,12 @@ import java.math.RoundingMode
 import java.time.LocalDate
 import java.time.YearMonth
 
-/** Scan = company card. Claim = personal card, to claim back. Home = household expenses (not company). */
+/** Scan = company card. Claim = personal card, to claim back. Home = household expenses. Self Assessment = personal tax return documents. */
 enum class Stream(val folder: String, val title: String, val subtitle: String) {
     SCAN("Scan", "Scan", "Company card"),
     CLAIM("Claim", "Claim", "Personal card"),
-    HOME("Home", "Home", "Home expenses");
+    HOME("Home", "Home", "Home expenses"),
+    SELF("SelfAssessment", "Self Assessment", "Tax return docs");
 
     companion object {
         fun fromFolder(f: String): Stream? = entries.firstOrNull { it.folder.equals(f, true) }
