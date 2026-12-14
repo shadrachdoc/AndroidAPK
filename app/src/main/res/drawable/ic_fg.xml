@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Receipt with a zig-zag bottom and a pound sign -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M36,28 L72,28 L72,78 L68,74 L64,78 L60,74 L56,78 L52,74 L48,78 L44,74 L40,78 L36,74 Z" />
+    <path android:fillColor="#1E4FD8"
+        android:pathData="M42,36 L66,36 L66,39 L42,39 Z M42,43 L60,43 L60,46 L42,46 Z" />
+    <path android:fillColor="#FFB020"
+        android:pathData="M58,52 C54,50 50,52 50,56 L50,58 L47,58 L47,61 L50,61 C50,64 49,66 46,68 L62,68 L62,65 L52,65 C53,64 53,62 53,61 L57,61 L57,58 L53,58 L53,56 C53,54 55,53 57,54 Z" />
+</vector>

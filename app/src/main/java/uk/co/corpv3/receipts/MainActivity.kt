@@ -1,0 +1,622 @@
+package uk.co.corpv3.receipts
+
+import android.app.Activity
+import android.app.DatePickerDialog
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
+import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
+import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.math.BigDecimal
+import java.time.LocalDate
+import java.time.YearMonth
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+val ScanBlue = Color(0xFF1E4FD8)
+val ClaimOrange = Color(0xFFE67800)
+val WarnBg = Color(0xFFFFF1DC)
+val WarnFg = Color(0xFFB25A00)
+val OkGreen = Color(0xFF1B8A3A)
+val HomePurple = Color(0xFF7B3FC4)
+
+fun Stream.color() = when (this) {
+    Stream.SCAN -> ScanBlue
+    Stream.CLAIM -> ClaimOrange
+    Stream.HOME -> HomePurple
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        UploadWorker.kick(this)
+        setContent {
+            MaterialTheme(
+                colorScheme = lightColorScheme(
+                    primary = ScanBlue, secondary = ClaimOrange,
+                    background = Color(0xFFF6F7FB), surface = Color.White,
+                )
+            ) { App() }
+        }
+    }
+}
+
+enum class Screen { HOME, CONFIRM, REPORT, SETTINGS }
+
+data class Draft(
+    val stream: Stream,
+    val pdf: File,
+    val preview: Bitmap?,
+    val date: LocalDate,
+    val dateFound: Boolean,
+    val shop: String,
+    val shopFound: Boolean,
+    val amount: String,
+    val amountFound: Boolean,
+)
+
+fun toast(ctx: Context, msg: String) = Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
+
+fun uriFor(ctx: Context, f: File): Uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f)
+
+fun openPdf(ctx: Context, f: File) {
+    val i = Intent(Intent.ACTION_VIEW).setDataAndType(uriFor(ctx, f), "application/pdf")
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    try { ctx.startActivity(i) } catch (e: Exception) { toast(ctx, "No PDF viewer found on this phone.") }
+}
+
+fun sharePdf(ctx: Context, f: File) {
+    val i = Intent(Intent.ACTION_SEND).setType("application/pdf")
+        .putExtra(Intent.EXTRA_STREAM, uriFor(ctx, f))
+        .putExtra(Intent.EXTRA_SUBJECT, f.nameWithoutExtension.replace('_', ' '))
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    ctx.startActivity(Intent.createChooser(i, "Share report"))
+}
+
+@Composable
+fun App() {
+    val ctx = LocalContext.current
+    val activity = ctx as Activity
+    val store = remember { Store(ctx) }
+    val scope = rememberCoroutineScope()
+
+    var screen by remember { mutableStateOf(if (store.driveConfigured) Screen.HOME else Screen.HOME) }
+    var draft by remember { mutableStateOf<Draft?>(null) }
+    var busy by remember { mutableStateOf<String?>(null) }
+    var pendingStream by remember { mutableStateOf(Stream.SCAN) }
+
+    val scanLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { res ->
+        if (res.resultCode != Activity.RESULT_OK) return@rememberLauncherForActivityResult
+        val result = GmsDocumentScanningResult.fromActivityResultIntent(res.data) ?: return@rememberLauncherForActivityResult
+        val pdfUri = result.pdf?.uri
+        if (pdfUri == null) { toast(ctx, "Scan failed, please try again."); return@rememberLauncherForActivityResult }
+        val pages = result.pages?.map { it.imageUri } ?: emptyList()
+        busy = "Reading the receipt…"
+        scope.launch {
+            val d = withContext(Dispatchers.IO) { readReceipt(ctx, store, pendingStream, pdfUri, pages) }
+            busy = null
+            draft = d
+            screen = Screen.CONFIRM
+        }
+    }
+
+    fun startScan(stream: Stream) {
+        pendingStream = stream
+        val options = GmsDocumentScannerOptions.Builder()
+            .setGalleryImportAllowed(true)
+            .setPageLimit(8)
+            .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG, GmsDocumentScannerOptions.RESULT_FORMAT_PDF)
+            .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL)
+            .build()
+        GmsDocumentScanning.getClient(options).getStartScanIntent(activity)
+            .addOnSuccessListener { sender -> scanLauncher.launch(IntentSenderRequest.Builder(sender).build()) }
+            .addOnFailureListener {
+                toast(ctx, "Camera scanner isn't ready yet. Make sure Google Play services is up to date, then try again.")
+            }
+    }
+
+    BackHandler(enabled = screen != Screen.HOME) { screen = Screen.HOME; draft = null }
+
+    Box(Modifier.fillMaxSize()) {
+        when (screen) {
+            Screen.HOME -> HomeScreen(store, onScan = ::startScan,
+                onReport = { screen = Screen.REPORT }, onSettings = { screen = Screen.SETTINGS })
+            Screen.CONFIRM -> draft?.let { d ->
+                ConfirmScreen(d,
+                    onCancel = { draft = null; screen = Screen.HOME },
+                    onSave = { final, again ->
+                        val amount = final.amount.replace(',', '.').replace("£", "").trim().toBigDecimal()
+                        val f = store.saveReceipt(final.stream, final.date, final.shop, amount, final.pdf)
+                        final.pdf.delete()
+                        UploadWorker.kick(ctx)
+                        toast(ctx, "Saved: ${f.nameWithoutExtension}")
+                        draft = null
+                        screen = Screen.HOME
+                        if (again) startScan(final.stream)
+                    })
+            } ?: run { screen = Screen.HOME }
+            Screen.REPORT -> ReportScreen(store, onBack = { screen = Screen.HOME })
+            Screen.SETTINGS -> SettingsScreen(store, onBack = { screen = Screen.HOME })
+        }
+        busy?.let { msg ->
+            Box(Modifier.fillMaxSize().background(Color(0x88000000)), contentAlignment = Alignment.Center) {
+                Card { Row(Modifier.padding(24.dp), verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(); Spacer(Modifier.width(16.dp)); Text(msg, fontSize = 18.sp)
+                } }
+            }
+        }
+    }
+}
+
+/** Copies the scanned PDF, reads the text and guesses date / shop / amount. */
+suspend fun readReceipt(ctx: Context, store: Store, stream: Stream, pdfUri: Uri, pages: List<Uri>): Draft {
+    val tmp = store.copyUriTo(pdfUri, File(ctx.cacheDir, "scan_${System.currentTimeMillis()}.pdf"))
+    val lines = mutableListOf<OcrLine>()
+    val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    pages.forEachIndexed { i, uri ->
+        try {
+            val text = recognizer.process(InputImage.fromFilePath(ctx, uri)).await()
+            for (b in text.textBlocks) for (l in b.lines) {
+                val box = l.boundingBox ?: continue
+                lines += OcrLine(l.text, i, box.left, box.top, box.bottom)
+            }
+        } catch (_: Exception) { }
+    }
+    recognizer.close()
+    val g = ReceiptParser.parse(lines)
+    val preview = pages.firstOrNull()?.let { loadPreview(ctx, it) }
+    return Draft(
+        stream = stream, pdf = tmp, preview = preview,
+        date = g.date ?: LocalDate.now(), dateFound = g.date != null,
+        shop = g.shop ?: "", shopFound = g.shop != null,
+        amount = g.amount?.let { ReceiptName.amountText(it) } ?: "", amountFound = g.amount != null,
+    )
+}
+
+fun loadPreview(ctx: Context, uri: Uri): Bitmap? = try {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    var sample = 1
+    while (bounds.outWidth / sample > 1200) sample *= 2
+    ctx.contentResolver.openInputStream(uri)?.use {
+        BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+    }
+} catch (_: Exception) { null }
+
+// ------------------------------------------------------------------ Home
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HomeScreen(store: Store, onScan: (Stream) -> Unit, onReport: () -> Unit, onSettings: () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var receipts by remember { mutableStateOf(store.recent()) }
+    var toDelete by remember { mutableStateOf<Receipt?>(null) }
+    LaunchedEffect(Unit) { while (true) { receipts = withContext(Dispatchers.IO) { store.recent() }; delay(3000) } }
+    val waiting = receipts.count { !it.uploaded }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(title = { Text("CorpV3 Receipts", fontWeight = FontWeight.Bold) },
+                actions = { IconButton(onClick = onSettings) { Icon(Icons.Default.Settings, "Settings") } })
+        }
+    ) { pad ->
+        LazyColumn(Modifier.padding(pad).fillMaxSize(), contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            item {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    BigButton(Stream.SCAN, "📷", Modifier.weight(1f)) { onScan(Stream.SCAN) }
+                    BigButton(Stream.CLAIM, "🧾", Modifier.weight(1f)) { onScan(Stream.CLAIM) }
+                }
+            }
+            item {
+                Row(Modifier.fillMaxWidth().height(80.dp).clip(RoundedCornerShape(20.dp)).background(Stream.HOME.color())
+                    .clickable { onScan(Stream.HOME) }.padding(horizontal = 20.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text("🏠", fontSize = 34.sp)
+                    Spacer(Modifier.width(14.dp))
+                    Column {
+                        Text("Home", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                        Text("Home expenses – kept separate from the company", color = Color.White.copy(alpha = 0.9f), fontSize = 13.sp)
+                    }
+                }
+            }
+            item {
+                Button(onClick = onReport, Modifier.fillMaxWidth().height(60.dp), shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF14203C))) {
+                    Text("📄  Monthly report", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            item {
+                val (bg, fg, msg) = when {
+                    !store.driveConfigured -> Triple(WarnBg, WarnFg, "Google Drive not connected – receipts are only on this phone. Tap to connect.")
+                    waiting > 0 -> Triple(WarnBg, WarnFg, "⏳ $waiting waiting to upload – will send automatically when online.")
+                    else -> Triple(Color(0xFFE6F4EA), OkGreen, "☁️ All receipts are saved in Google Drive.")
+                }
+                Text(msg, color = fg, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                    .background(bg).clickable(enabled = !store.driveConfigured) { onSettings() }.padding(12.dp))
+            }
+            item { Text("Recent receipts", fontWeight = FontWeight.Bold, fontSize = 16.sp) }
+            if (receipts.isEmpty()) item {
+                Text("Nothing yet. Tap Scan (company card), Claim (personal card) or Home (home expenses) to photograph your first receipt.",
+                    color = Color.Gray)
+            }
+            items(receipts, key = { it.file.absolutePath }) { r ->
+                ReceiptRow(r, onOpen = { openPdf(ctx, r.file) }, onDelete = { toDelete = r })
+            }
+        }
+    }
+
+    toDelete?.let { r ->
+        AlertDialog(onDismissRequest = { toDelete = null },
+            title = { Text("Delete this receipt?") },
+            text = { Text("${r.file.nameWithoutExtension}\n\nIt will also be removed from Google Drive.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    toDelete = null
+                    scope.launch {
+                        val err = withContext(Dispatchers.IO) {
+                            try {
+                                if (r.uploaded && store.driveConfigured) {
+                                    DriveClient(store.driveUrl, store.driveKey).trash(
+                                        listOf(r.stream.folder, YearMonth.from(r.date).toString()), r.file.name)
+                                }
+                                store.markUploaded(r.file, false); r.file.delete(); null
+                            } catch (e: Exception) { e.message }
+                        }
+                        toast(ctx, err?.let { "Couldn't delete from Drive (are you online?): $it" } ?: "Deleted")
+                        receipts = store.recent()
+                    }
+                }) { Text("Delete", color = Color.Red) }
+            },
+            dismissButton = { TextButton(onClick = { toDelete = null }) { Text("Cancel") } })
+    }
+}
+
+@Composable
+fun BigButton(stream: Stream, emoji: String, modifier: Modifier, onClick: () -> Unit) {
+    Column(modifier.height(170.dp).clip(RoundedCornerShape(20.dp)).background(stream.color())
+        .clickable(onClick = onClick).padding(12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+        Text(emoji, fontSize = 44.sp)
+        Spacer(Modifier.height(6.dp))
+        Text(stream.title, color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+        Text(stream.subtitle, color = Color.White.copy(alpha = 0.9f), fontSize = 14.sp)
+    }
+}
+
+@Composable
+fun ReceiptRow(r: Receipt, onOpen: () -> Unit, onDelete: () -> Unit) {
+    val dmy = remember { DateTimeFormatter.ofPattern("dd MMM yyyy", Locale.UK) }
+    Card(Modifier.fillMaxWidth().clickable(onClick = onOpen), colors = CardDefaults.cardColors(containerColor = Color.White)) {
+        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(10.dp, 44.dp).clip(RoundedCornerShape(5.dp)).background(r.stream.color()))
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(r.shop, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("${r.date.format(dmy)} · ${r.stream.title} · ${if (r.uploaded) "☁️ in Drive" else "⏳ waiting"}",
+                    fontSize = 13.sp, color = Color.Gray)
+            }
+            Text("£" + ReceiptName.amountText(r.amount), fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            IconButton(onClick = onDelete) { Icon(Icons.Default.Delete, "Delete", tint = Color.Gray) }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Confirm
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ConfirmScreen(d: Draft, onCancel: () -> Unit, onSave: (Draft, Boolean) -> Unit) {
+    val ctx = LocalContext.current
+    var stream by remember { mutableStateOf(d.stream) }
+    var date by remember { mutableStateOf(d.date) }
+    var dateTouched by remember { mutableStateOf(false) }
+    var shop by remember { mutableStateOf(d.shop) }
+    var amount by remember { mutableStateOf(d.amount) }
+    val dmy = remember { DateTimeFormatter.ofPattern("EEE dd MMM yyyy", Locale.UK) }
+
+    val amountValue = amount.replace(',', '.').replace("£", "").trim().toBigDecimalOrNull()
+    val amountOk = amountValue != null && amountValue > BigDecimal.ZERO
+    val shopOk = shop.isNotBlank()
+    val fileName = "${ReceiptName.base(date, shop.ifBlank { "Receipt" }, amountValue ?: BigDecimal.ZERO)}.pdf"
+
+    fun pickDate() {
+        DatePickerDialog(ctx, { _, y, m, day -> date = LocalDate.of(y, m + 1, day); dateTouched = true },
+            date.year, date.monthValue - 1, date.dayOfMonth).show()
+    }
+
+    Scaffold(topBar = {
+        TopAppBar(title = { Text("Check & save") },
+            navigationIcon = { IconButton(onClick = onCancel) { Icon(Icons.Default.ArrowBack, "Back") } })
+    }) { pad ->
+        Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+
+            d.preview?.let {
+                Image(it.asImageBitmap(), "Receipt", contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp).clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFFEDEFF3)))
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Stream.entries.forEach { s ->
+                    val sel = s == stream
+                    Box(Modifier.weight(1f).height(58.dp).clip(RoundedCornerShape(12.dp))
+                        .background(if (sel) s.color() else Color.White)
+                        .border(2.dp, s.color(), RoundedCornerShape(12.dp))
+                        .clickable { stream = s }, contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(s.title, color = if (sel) Color.White else s.color(), fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                            Text(s.subtitle, color = if (sel) Color.White else s.color(), fontSize = 11.sp, maxLines = 1)
+                        }
+                    }
+                }
+            }
+
+            // Date - highlighted when it couldn't be read
+            val dateWarn = !d.dateFound && !dateTouched
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                .background(if (dateWarn) WarnBg else Color.White)
+                .border(if (dateWarn) 2.dp else 1.dp, if (dateWarn) WarnFg else Color.LightGray, RoundedCornerShape(12.dp))
+                .clickable { pickDate() }.padding(14.dp)) {
+                Text("Receipt date", fontSize = 13.sp, color = Color.Gray)
+                Text("📅  " + date.format(dmy), fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                if (dateWarn) Text("Couldn't read the date – tap to pick the right one", color = WarnFg, fontSize = 13.sp)
+            }
+
+            OutlinedTextField(value = shop, onValueChange = { shop = it }, label = { Text("Shop / supplier") },
+                singleLine = true, modifier = Modifier.fillMaxWidth(),
+                isError = !shopOk,
+                supportingText = { if (!d.shopFound && shop.isBlank()) Text("Couldn't read the shop name – please type it") })
+
+            OutlinedTextField(value = amount, onValueChange = { amount = it }, label = { Text("Amount (£)") },
+                singleLine = true, modifier = Modifier.fillMaxWidth(), prefix = { Text("£ ") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                isError = !amountOk,
+                supportingText = {
+                    if (!amountOk) Text(if (!d.amountFound && amount.isBlank()) "Couldn't read the total – please type it" else "Enter an amount like 10.65")
+                })
+
+            Text("File name: $fileName", fontSize = 13.sp, color = Color.Gray)
+
+            val canSave = amountOk && shopOk
+            Button(onClick = { onSave(d.copy(stream = stream, date = date, shop = shop.trim(), amount = amount), false) },
+                enabled = canSave, modifier = Modifier.fillMaxWidth().height(58.dp), shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = stream.color())) {
+                Text("✔  Save", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+            }
+            OutlinedButton(onClick = { onSave(d.copy(stream = stream, date = date, shop = shop.trim(), amount = amount), true) },
+                enabled = canSave, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(14.dp)) {
+                Text("Save & scan next receipt", fontSize = 16.sp)
+            }
+            TextButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) { Text("Discard", color = Color.Gray) }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Report
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ReportScreen(store: Store, onBack: () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val months = remember { (0 until 24).map { YearMonth.now().minusMonths(it.toLong()) } }
+    var month by remember { mutableStateOf(YearMonth.now()) }
+    var stream by remember { mutableStateOf(Stream.SCAN) }
+    var menuOpen by remember { mutableStateOf(false) }
+    var progress by remember { mutableStateOf<String?>(null) }
+    var report by remember { mutableStateOf<ReportBuilder.Report?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    val saveToPhone = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
+        val r = report ?: return@rememberLauncherForActivityResult
+        if (uri != null) {
+            try {
+                ctx.contentResolver.openOutputStream(uri)?.use { out -> r.file.inputStream().use { it.copyTo(out) } }
+                toast(ctx, "Saved to your phone")
+            } catch (e: Exception) { toast(ctx, "Couldn't save: ${e.message}") }
+        }
+    }
+
+    Scaffold(topBar = {
+        TopAppBar(title = { Text("Monthly report") },
+            navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Back") } })
+    }) { pad ->
+        Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)) {
+
+            Text("1. Choose the month", fontWeight = FontWeight.Bold)
+            Box {
+                OutlinedButton(onClick = { menuOpen = true }, Modifier.fillMaxWidth().height(56.dp),
+                    shape = RoundedCornerShape(12.dp)) {
+                    Text("📅  " + ReportBuilder.monthLabel(month) + "   ▾", fontSize = 18.sp)
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    months.forEach { m ->
+                        DropdownMenuItem(text = { Text(ReportBuilder.monthLabel(m), fontSize = 17.sp) },
+                            onClick = { month = m; menuOpen = false; report = null; error = null })
+                    }
+                }
+            }
+
+            Text("2. Choose the type", fontWeight = FontWeight.Bold)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Stream.entries.forEach { s ->
+                    val sel = s == stream
+                    Box(Modifier.weight(1f).height(58.dp).clip(RoundedCornerShape(12.dp))
+                        .background(if (sel) s.color() else Color.White)
+                        .border(2.dp, s.color(), RoundedCornerShape(12.dp))
+                        .clickable { stream = s; report = null; error = null }, contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(s.title, color = if (sel) Color.White else s.color(), fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                            Text(s.subtitle, color = if (sel) Color.White else s.color(), fontSize = 11.sp, maxLines = 1)
+                        }
+                    }
+                }
+            }
+
+            Button(onClick = {
+                report = null; error = null; progress = "Starting…"
+                scope.launch {
+                    try {
+                        report = withContext(Dispatchers.IO) {
+                            ReportBuilder(ctx).build(stream, month) { msg -> scope.launch { progress = msg } }
+                        }
+                    } catch (e: Exception) { error = e.message ?: "Something went wrong" }
+                    progress = null
+                }
+            }, enabled = progress == null, modifier = Modifier.fillMaxWidth().height(60.dp), shape = RoundedCornerShape(14.dp)) {
+                Text("Generate report", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+            }
+
+            progress?.let {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(24.dp)); Spacer(Modifier.width(12.dp)); Text(it)
+                }
+            }
+            error?.let { Text(it, color = WarnFg, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(WarnBg).padding(12.dp)) }
+
+            report?.let { r ->
+                Card(colors = CardDefaults.cardColors(containerColor = Color.White), modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("✅ Report ready", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                        Text("${r.stream.title} · ${ReportBuilder.monthLabel(r.month)}")
+                        Text("${r.count} receipts · Total £${ReceiptName.amountText(r.total)}", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                        Text(r.file.name, fontSize = 12.sp, color = Color.Gray)
+                        if (r.offline) Text("Couldn't reach Google Drive, so this only includes receipts on this phone.", color = WarnFg, fontSize = 13.sp)
+                        else if (!store.driveConfigured) Text("Drive isn't connected, so this only includes receipts on this phone.", color = WarnFg, fontSize = 13.sp)
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(onClick = { sharePdf(ctx, r.file) }, Modifier.weight(1f).height(56.dp), shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = OkGreen)) { Text("Share", fontSize = 17.sp) }
+                    Button(onClick = {
+                        if (!store.driveConfigured) { toast(ctx, "Connect Google Drive in Settings first, or use 'Save to phone'."); return@Button }
+                        progress = "Saving to Google Drive…"
+                        scope.launch {
+                            val err = withContext(Dispatchers.IO) {
+                                try { DriveClient(store.driveUrl, store.driveKey).upload(listOf("Reports"), r.file.name, r.file, overwrite = true); null }
+                                catch (e: Exception) { e.message }
+                            }
+                            progress = null
+                            toast(ctx, err?.let { "Couldn't save to Drive: $it" } ?: "Saved in Drive › CorpV3 Receipts › Reports")
+                        }
+                    }, Modifier.weight(1f).height(56.dp), shape = RoundedCornerShape(14.dp)) { Text("Save to Drive", fontSize = 17.sp) }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(onClick = { openPdf(ctx, r.file) }, Modifier.weight(1f).height(50.dp)) { Text("Open") }
+                    OutlinedButton(onClick = { saveToPhone.launch(r.file.name) }, Modifier.weight(1f).height(50.dp)) { Text("Save to phone") }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Settings
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(store: Store, onBack: () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var url by remember { mutableStateOf(store.driveUrl) }
+    var key by remember { mutableStateOf(store.driveKey) }
+    var status by remember { mutableStateOf<String?>(null) }
+    var testing by remember { mutableStateOf(false) }
+
+    Scaffold(topBar = {
+        TopAppBar(title = { Text("Google Drive") },
+            navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Back") } })
+    }) { pad ->
+        Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("Both phones use the same Drive link and key, so all receipts go into one shared " +
+                "\"CorpV3 Receipts\" folder in your company Google account.", color = Color.DarkGray)
+            OutlinedTextField(value = url, onValueChange = { url = it }, label = { Text("Drive link (Apps Script URL)") },
+                modifier = Modifier.fillMaxWidth(), minLines = 2)
+            OutlinedTextField(value = key, onValueChange = { key = it }, label = { Text("Secret key") },
+                singleLine = true, modifier = Modifier.fillMaxWidth())
+            Button(onClick = {
+                store.driveUrl = url; store.driveKey = key
+                testing = true; status = null
+                scope.launch {
+                    status = withContext(Dispatchers.IO) {
+                        try { "✅ Connected to " + DriveClient(url.trim(), key.trim()).ping().ifBlank { "Google Drive" } }
+                        catch (e: Exception) { "❌ " + (e.message ?: "Couldn't connect") }
+                    }
+                    testing = false
+                    if (status?.startsWith("✅") == true) UploadWorker.kick(ctx)
+                }
+            }, enabled = !testing && url.isNotBlank() && key.isNotBlank(),
+                modifier = Modifier.fillMaxWidth().height(56.dp), shape = RoundedCornerShape(14.dp)) {
+                Text(if (testing) "Testing…" else "Save & test connection", fontSize = 17.sp)
+            }
+            status?.let { Text(it, fontSize = 16.sp) }
+            Spacer(Modifier.height(8.dp))
+            Text("One-time setup (on a computer)", fontWeight = FontWeight.Bold)
+            Text(
+                "1. Sign in to the company Google account and open script.google.com → New project.\n" +
+                    "2. Paste in the CorpV3 Receipts script, and change the KEY line to your own secret.\n" +
+                    "3. Deploy → New deployment → Web app. Execute as: Me. Who has access: Anyone.\n" +
+                    "4. Copy the Web app URL into the box above, and type the same secret key.\n" +
+                    "5. Do the same on your wife's phone with the same link and key.",
+                fontSize = 14.sp, color = Color.DarkGray, textAlign = TextAlign.Start
+            )
+        }
+    }
+}
