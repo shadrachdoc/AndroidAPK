@@ -22,6 +22,15 @@ class UploadWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
         if (!store.driveConfigured) return@withContext Result.success()
         val client = DriveClient(store.driveUrl, store.driveKey)
         var failed = false
+        for (rel in store.pendingTrash()) {
+            try {
+                val parts = rel.split('/')
+                client.trash(parts.dropLast(1), parts.last())
+                store.trashDone(rel)
+            } catch (e: Exception) {
+                failed = true
+            }
+        }
         for (f in store.pending()) {
             try {
                 val folders = store.relPath(f).split('/').dropLast(1)   // [Scan, 2026-01]

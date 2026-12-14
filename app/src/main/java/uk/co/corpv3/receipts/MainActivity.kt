@@ -23,6 +23,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -30,9 +31,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -133,7 +136,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-enum class Screen { HOME, CONFIRM, REPORT, SETTINGS }
+enum class Screen { HOME, CONFIRM, EDIT, REPORT, SETTINGS }
 
 data class Draft(
     val stream: Stream,
@@ -176,6 +179,7 @@ fun App() {
     var draft by remember { mutableStateOf<Draft?>(null) }
     var busy by remember { mutableStateOf<String?>(null) }
     var pendingStream by remember { mutableStateOf(Stream.SCAN) }
+    var editing by remember { mutableStateOf<Receipt?>(null) }
 
     val scanLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { res ->
         if (res.resultCode != Activity.RESULT_OK) return@rememberLauncherForActivityResult
@@ -207,12 +211,36 @@ fun App() {
             }
     }
 
-    BackHandler(enabled = screen != Screen.HOME) { screen = Screen.HOME; draft = null }
+    BackHandler(enabled = screen != Screen.HOME) { screen = Screen.HOME; draft = null; editing = null }
 
     Box(Modifier.fillMaxSize()) {
         when (screen) {
             Screen.HOME -> HomeScreen(store, onScan = ::startScan,
-                onReport = { screen = Screen.REPORT }, onSettings = { screen = Screen.SETTINGS })
+                onReport = { screen = Screen.REPORT }, onSettings = { screen = Screen.SETTINGS },
+                onEdit = { r ->
+                    busy = "Opening…"
+                    scope.launch {
+                        val prev = withContext(Dispatchers.IO) { pdfPreview(r.file) }
+                        busy = null
+                        editing = r
+                        draft = Draft(r.stream, r.file, prev, r.date, true, r.shop, true,
+                            ReceiptName.amountText(r.amount), true)
+                        screen = Screen.EDIT
+                    }
+                })
+            Screen.EDIT -> {
+                val d = draft; val r = editing
+                if (d == null || r == null) screen = Screen.HOME
+                else ConfirmScreen(d, editMode = true,
+                    onCancel = { draft = null; editing = null; screen = Screen.HOME },
+                    onSave = { final, _ ->
+                        val amount = final.amount.replace(',', '.').replace("£", "").trim().ifBlank { "0" }.toBigDecimal()
+                        val f = store.update(r, final.stream, final.date, final.shop, amount)
+                        UploadWorker.kick(ctx)
+                        toast(ctx, "Updated: ${f.nameWithoutExtension}")
+                        draft = null; editing = null; screen = Screen.HOME
+                    })
+            }
             Screen.CONFIRM -> draft?.let { d ->
                 ConfirmScreen(d,
                     onCancel = { draft = null; screen = Screen.HOME },
@@ -265,6 +293,22 @@ suspend fun readReceipt(ctx: Context, store: Store, stream: Stream, pdfUri: Uri,
     )
 }
 
+/** First page of a saved receipt PDF, for the edit screen. */
+fun pdfPreview(f: File): Bitmap? = try {
+    android.os.ParcelFileDescriptor.open(f, android.os.ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
+        android.graphics.pdf.PdfRenderer(fd).use { r ->
+            r.openPage(0).use { page ->
+                val w = 1000
+                val h = (w.toFloat() * page.height / page.width).toInt().coerceIn(1, 4000)
+                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                bmp.eraseColor(android.graphics.Color.WHITE)
+                page.render(bmp, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                bmp
+            }
+        }
+    }
+} catch (_: Exception) { null }
+
 fun loadPreview(ctx: Context, uri: Uri): Bitmap? = try {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
@@ -279,13 +323,22 @@ fun loadPreview(ctx: Context, uri: Uri): Bitmap? = try {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun HomeScreen(store: Store, onScan: (Stream) -> Unit, onReport: () -> Unit, onSettings: () -> Unit) {
+fun HomeScreen(store: Store, onScan: (Stream) -> Unit, onReport: () -> Unit, onSettings: () -> Unit,
+               onEdit: (Receipt) -> Unit) {
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var receipts by remember { mutableStateOf(store.recent()) }
+    var receipts by remember { mutableStateOf(store.all()) }
     var toDelete by remember { mutableStateOf<Receipt?>(null) }
-    LaunchedEffect(Unit) { while (true) { receipts = withContext(Dispatchers.IO) { store.recent() }; delay(3000) } }
+    var typeFilter by rememberSaveable { mutableStateOf<String?>(null) }      // Stream name, null = all
+    var monthFilter by rememberSaveable { mutableStateOf<String?>(null) }     // "2026-01", null = all
+    var monthMenu by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { while (true) { receipts = withContext(Dispatchers.IO) { store.all() }; delay(3000) } }
     val waiting = receipts.count { !it.uploaded }
+    val months = receipts.map { YearMonth.from(it.date) }.distinct().sortedDescending()
+    val shown = receipts.filter {
+        (typeFilter == null || it.stream.name == typeFilter) &&
+            (monthFilter == null || YearMonth.from(it.date).toString() == monthFilter)
+    }
+    val shownTotal = shown.fold(BigDecimal.ZERO) { a, r -> a + r.amount }
 
     Scaffold(
         topBar = {
@@ -322,13 +375,46 @@ fun HomeScreen(store: Store, onScan: (Stream) -> Unit, onReport: () -> Unit, onS
                 Text(msg, color = fg, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
                     .background(bg).clickable(enabled = !store.driveConfigured) { onSettings() }.padding(12.dp))
             }
-            item { Text("Recent receipts", fontWeight = FontWeight.Bold, fontSize = 16.sp) }
+            item { Text("My receipts", fontWeight = FontWeight.Bold, fontSize = 18.sp) }
+            item {
+                // Type filter
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterPill("All", Color(0xFF14203C), typeFilter == null) { typeFilter = null }
+                    Stream.entries.forEach { st ->
+                        FilterPill(st.title, st.color(), typeFilter == st.name) { typeFilter = st.name }
+                    }
+                }
+            }
+            item {
+                // Month filter + count/total
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box {
+                        OutlinedButton(onClick = { monthMenu = true }, shape = RoundedCornerShape(12.dp)) {
+                            Text("📅 " + (monthFilter?.let { ReportBuilder.monthLabel(YearMonth.parse(it)) } ?: "All months") + "  ▾")
+                        }
+                        DropdownMenu(expanded = monthMenu, onDismissRequest = { monthMenu = false }) {
+                            DropdownMenuItem(text = { Text("All months") }, onClick = { monthFilter = null; monthMenu = false })
+                            months.forEach { m ->
+                                DropdownMenuItem(text = { Text(ReportBuilder.monthLabel(m)) },
+                                    onClick = { monthFilter = m.toString(); monthMenu = false })
+                            }
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Column(horizontalAlignment = Alignment.End) {
+                        Text("${shown.size} receipt${if (shown.size == 1) "" else "s"}", fontSize = 13.sp, color = Color.Gray)
+                        Text("£" + ReceiptName.amountText(shownTotal), fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                    }
+                }
+            }
             if (receipts.isEmpty()) item {
                 Text("Nothing yet. Tap Scan (company card), Claim (personal card), Home (home expenses) or Self Assessment (tax documents) to photograph your first receipt.",
                     color = Color.Gray)
+            } else if (shown.isEmpty()) item {
+                Text("No receipts match these filters.", color = Color.Gray)
             }
-            items(receipts, key = { it.file.absolutePath }) { r ->
-                ReceiptRow(r, onOpen = { openPdf(ctx, r.file) }, onDelete = { toDelete = r })
+            items(shown, key = { it.file.absolutePath }) { r ->
+                ReceiptRow(r, onOpen = { openPdf(ctx, r.file) }, onEdit = { onEdit(r) }, onDelete = { toDelete = r })
             }
         }
     }
@@ -340,19 +426,10 @@ fun HomeScreen(store: Store, onScan: (Stream) -> Unit, onReport: () -> Unit, onS
             confirmButton = {
                 TextButton(onClick = {
                     toDelete = null
-                    scope.launch {
-                        val err = withContext(Dispatchers.IO) {
-                            try {
-                                if (r.uploaded && store.driveConfigured) {
-                                    DriveClient(store.driveUrl, store.driveKey).trash(
-                                        listOf(r.stream.folder, YearMonth.from(r.date).toString()), r.file.name)
-                                }
-                                store.markUploaded(r.file, false); r.file.delete(); null
-                            } catch (e: Exception) { e.message }
-                        }
-                        toast(ctx, err?.let { "Couldn't delete from Drive (are you online?): $it" } ?: "Deleted")
-                        receipts = store.recent()
-                    }
+                    store.delete(r)
+                    UploadWorker.kick(ctx)
+                    toast(ctx, "Deleted")
+                    receipts = store.all()
                 }) { Text("Delete", color = Color.Red) }
             },
             dismissButton = { TextButton(onClick = { toDelete = null }) { Text("Cancel") } })
@@ -372,7 +449,17 @@ fun BigButton(stream: Stream, emoji: String, modifier: Modifier, onClick: () -> 
 }
 
 @Composable
-fun ReceiptRow(r: Receipt, onOpen: () -> Unit, onDelete: () -> Unit) {
+fun FilterPill(label: String, color: Color, selected: Boolean, onClick: () -> Unit) {
+    Box(Modifier.height(38.dp).clip(RoundedCornerShape(19.dp))
+        .background(if (selected) color else Color.White)
+        .border(1.5.dp, color, RoundedCornerShape(19.dp))
+        .clickable(onClick = onClick).padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
+        Text(label, color = if (selected) Color.White else color, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+    }
+}
+
+@Composable
+fun ReceiptRow(r: Receipt, onOpen: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) {
     val dmy = remember { DateTimeFormatter.ofPattern("dd MMM yyyy", Locale.UK) }
     Card(Modifier.fillMaxWidth().clickable(onClick = onOpen), colors = CardDefaults.cardColors(containerColor = Color.White)) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -384,6 +471,7 @@ fun ReceiptRow(r: Receipt, onOpen: () -> Unit, onDelete: () -> Unit) {
                     fontSize = 13.sp, color = Color.Gray)
             }
             Text("£" + ReceiptName.amountText(r.amount), fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            IconButton(onClick = onEdit) { Icon(Icons.Default.Edit, "Edit", tint = ScanBlue) }
             IconButton(onClick = onDelete) { Icon(Icons.Default.Delete, "Delete", tint = Color.Gray) }
         }
     }
@@ -393,7 +481,7 @@ fun ReceiptRow(r: Receipt, onOpen: () -> Unit, onDelete: () -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ConfirmScreen(d: Draft, onCancel: () -> Unit, onSave: (Draft, Boolean) -> Unit) {
+fun ConfirmScreen(d: Draft, editMode: Boolean = false, onCancel: () -> Unit, onSave: (Draft, Boolean) -> Unit) {
     val ctx = LocalContext.current
     var stream by remember { mutableStateOf(d.stream) }
     var date by remember { mutableStateOf(d.date) }
@@ -415,7 +503,7 @@ fun ConfirmScreen(d: Draft, onCancel: () -> Unit, onSave: (Draft, Boolean) -> Un
     }
 
     Scaffold(topBar = {
-        TopAppBar(title = { Text("Check & save") },
+        TopAppBar(title = { Text(if (editMode) "Edit receipt" else "Check & save") },
             navigationIcon = { IconButton(onClick = onCancel) { Icon(Icons.Default.ArrowBack, "Back") } })
     }) { pad ->
         Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -461,11 +549,13 @@ fun ConfirmScreen(d: Draft, onCancel: () -> Unit, onSave: (Draft, Boolean) -> Un
                 colors = ButtonDefaults.buttonColors(containerColor = stream.color())) {
                 Text("✔  Save", fontSize = 19.sp, fontWeight = FontWeight.Bold)
             }
-            OutlinedButton(onClick = { onSave(d.copy(stream = stream, date = date, shop = shop.trim(), amount = amount), true) },
+            if (!editMode) OutlinedButton(onClick = { onSave(d.copy(stream = stream, date = date, shop = shop.trim(), amount = amount), true) },
                 enabled = canSave, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(14.dp)) {
                 Text("Save & scan next receipt", fontSize = 16.sp)
             }
-            TextButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) { Text("Discard", color = Color.Gray) }
+            TextButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) {
+                Text(if (editMode) "Cancel" else "Discard", color = Color.Gray)
+            }
         }
     }
 }

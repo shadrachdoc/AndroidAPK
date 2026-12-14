@@ -119,5 +119,45 @@ class Store(context: Context) {
         File(root, "${stream.folder}/$ym").listFiles { f -> f.isFile && f.name.endsWith(".pdf") }
             ?.toList() ?: emptyList()
 
+    // ---- Drive files to remove (after an edit or delete). Done by UploadWorker, so it also works offline.
+    fun pendingTrash(): Set<String> = prefs.getStringSet("trash", emptySet()) ?: emptySet()
+    private fun setTrash(rel: String, add: Boolean) = synchronized(LOCK) {
+        val s = HashSet(pendingTrash()); if (add) s.add(rel) else s.remove(rel)
+        prefs.edit().putStringSet("trash", s).commit()
+    }
+    fun trashDone(rel: String) = setTrash(rel, false)
+
+    /** Change type / date / shop / amount: renames the file (and moves it to the right month folder). */
+    fun update(r: Receipt, stream: Stream, date: LocalDate, shop: String, amount: BigDecimal): File {
+        val old = r.file
+        val dir = monthDir(stream, YearMonth.from(date))
+        val base = ReceiptName.base(date, shop, amount)
+        var target = File(dir, "$base.pdf")
+        if (target.absolutePath == old.absolutePath) return old
+        var n = 2
+        while (target.exists()) {
+            target = File(dir, "${base}_$n.pdf"); n++
+            if (target.absolutePath == old.absolutePath) return old
+        }
+        val wasUploaded = isUploaded(old)
+        val oldRel = relPath(old)
+        if (!old.renameTo(target)) { old.copyTo(target); old.delete() }
+        markUploaded(old, false)
+        if (wasUploaded) setTrash(oldRel, true)
+        return target
+    }
+
+    fun delete(r: Receipt) {
+        if (isUploaded(r.file)) setTrash(relPath(r.file), true)
+        markUploaded(r.file, false)
+        r.file.delete()
+    }
+
+    fun all(): List<Receipt> {
+        val s = uploadedSet()
+        return allFiles().mapNotNull { toReceipt(it, s) }
+            .sortedWith(compareByDescending<Receipt> { it.date }.thenByDescending { it.file.lastModified() })
+    }
+
     companion object { private val LOCK = Any() }
 }

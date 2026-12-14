@@ -45,6 +45,14 @@ function folder(path, create) {
   return f;
 }
 
+/** Files with this name in the folder, ignoring anything already in the Bin. */
+function live(f, name) {
+  const out = [];
+  const it = f.getFilesByName(name);
+  while (it.hasNext()) { const x = it.next(); if (!x.isTrashed()) out.push(x); }
+  return out;
+}
+
 function upload(req) {
   const lock = LockService.getScriptLock();
   lock.waitLock(30000);
@@ -56,17 +64,13 @@ function upload(req) {
     const base = dot > 0 ? name.slice(0, dot) : name;
     const ext = dot > 0 ? name.slice(dot) : '';
     if (req.overwrite) {
-      const ex = f.getFilesByName(name);
-      while (ex.hasNext()) ex.next().setTrashed(true);
+      live(f, name).forEach(function (x) { x.setTrashed(true); });
     } else {
       // Same upload retried after a dropped connection -> don't duplicate it.
-      const same = f.getFilesByName(name);
-      while (same.hasNext()) {
-        const s = same.next();
-        if (s.getSize() === bytes.length) return { ok: true, id: s.getId(), name: name };
-      }
+      const same = live(f, name).filter(function (x) { return x.getSize() === bytes.length; });
+      if (same.length) return { ok: true, id: same[0].getId(), name: name };
       let n = 2;
-      while (f.getFilesByName(name).hasNext()) { name = base + '_' + n + ext; n++; }
+      while (live(f, name).length) { name = base + '_' + n + ext; n++; }
     }
     const file = f.createFile(Utilities.newBlob(bytes, req.mime || 'application/pdf', name));
     return { ok: true, id: file.getId(), name: name };
@@ -82,6 +86,7 @@ function list(req) {
     const it = f.getFiles();
     while (it.hasNext()) {
       const x = it.next();
+      if (x.isTrashed()) continue;
       files.push({ id: x.getId(), name: x.getName(), size: x.getSize() });
     }
   }
@@ -96,8 +101,7 @@ function getFile(req) {
 function trash(req) {
   const f = folder(req.path, false);
   if (f) {
-    const it = f.getFilesByName(req.name);
-    while (it.hasNext()) it.next().setTrashed(true);
+    live(f, req.name).forEach(function (x) { x.setTrashed(true); });
   }
   return { ok: true };
 }
