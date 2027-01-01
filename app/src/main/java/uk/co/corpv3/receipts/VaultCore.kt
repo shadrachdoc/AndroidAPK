@@ -129,21 +129,49 @@ data class VaultMeta(
     val familySalt: String,
     val familyCheck: String,      // proves a typed pairing code is right
     val profiles: List<VaultProfile>,
+    val rev: Long = 0,            // bumps when the admin changes, so the newest choice wins on sync
 ) {
     val live get() = profiles.filter { !it.deleted }
 
     fun toJson(): String = JSONObject().put("v", 1).put("adminId", adminId).put("adminPublic", adminPublic)
         .put("adminPrivate", adminPrivate).put("recoverySalt", recoverySalt).put("recoveryWrapped", recoveryWrapped)
-        .put("familySalt", familySalt).put("familyCheck", familyCheck)
+        .put("familySalt", familySalt).put("familyCheck", familyCheck).put("rev", rev)
         .put("profiles", JSONArray().apply { profiles.forEach { put(it.toJson()) } }).toString()
 
     fun withProfile(p: VaultProfile) = copy(profiles = profiles.filter { it.id != p.id } + p)
 
-    /** Combine two copies (this phone / Drive): newest version of each profile wins. */
+    /** Combine two copies (this phone / Drive): newest admin settings and newest version of each profile win. */
     fun merge(other: VaultMeta): VaultMeta {
         val map = LinkedHashMap<String, VaultProfile>()
         (profiles + other.profiles).forEach { p -> val cur = map[p.id]; if (cur == null || p.updated > cur.updated) map[p.id] = p }
-        return copy(profiles = map.values.toList())
+        val base = if (other.rev > rev) other else this
+        return base.copy(profiles = map.values.toList())
+    }
+
+    /** Same vault (same pairing code)? */
+    fun sameVault(other: VaultMeta) = familySalt == other.familySalt
+
+    data class Transfer(val meta: VaultMeta, val newAdminVk: ByteArray, val recoveryCode: String)
+
+    /**
+     * The current admin hands the admin role to another profile. Nobody's passwords change; the old admin
+     * becomes a normal profile (recoverable by the new admin) and the new admin gets a fresh recovery code.
+     */
+    fun transferAdmin(oldAdminVk: ByteArray, target: VaultProfile): Transfer {
+        val old = live.first { it.id == adminId }
+        require(target.id != old.id && !target.deleted)
+        val newVk = adminRecover(oldAdminVk, target)
+        val priv = VaultCrypto.open(oldAdminVk, adminPrivate)
+        val recovery = VaultCrypto.newCode()
+        val rSalt = VaultCrypto.random(16)
+        val now = System.currentTimeMillis()
+        val oldNow = old.copy(admin = false, escrow = VaultCrypto.rsaWrap(adminPublic, oldAdminVk), updated = now)
+        val newNow = target.copy(admin = true, escrow = null, updated = now)
+        val m = copy(adminId = target.id, adminPrivate = VaultCrypto.seal(newVk, priv),
+            recoverySalt = VaultCrypto.b64(rSalt),
+            recoveryWrapped = VaultCrypto.seal(VaultCrypto.derive(VaultCrypto.normalizeCode(recovery), rSalt), newVk),
+            rev = maxOf(rev + 1, now)).withProfile(oldNow).withProfile(newNow)
+        return Transfer(m, newVk, recovery)
     }
 
     fun checkFamilyCode(code: String): Boolean = try {
@@ -158,7 +186,8 @@ data class VaultMeta(
             val arr = o.getJSONArray("profiles")
             return VaultMeta(o.getString("adminId"), o.getString("adminPublic"), o.getString("adminPrivate"),
                 o.getString("recoverySalt"), o.getString("recoveryWrapped"), o.getString("familySalt"),
-                o.getString("familyCheck"), (0 until arr.length()).map { VaultProfile.from(arr.getJSONObject(it)) })
+                o.getString("familyCheck"), (0 until arr.length()).map { VaultProfile.from(arr.getJSONObject(it)) },
+                o.optLong("rev", 0))
         }
 
         data class Created(val meta: VaultMeta, val admin: VaultProfile, val vk: ByteArray, val familyCode: String, val recoveryCode: String)

@@ -54,6 +54,8 @@ class VaultRepo(context: Context) {
 
     fun updateProfile(p: VaultProfile) { val m = meta() ?: return; saveMetaLocal(m.withProfile(p)) }
 
+    fun saveMeta(m: VaultMeta) = saveMetaLocal(m)
+
     fun deleteProfile(p: VaultProfile) {
         updateProfile(p.copy(deleted = true, updated = System.currentTimeMillis()))
         File(dir, "${p.id}.json").delete()
@@ -117,7 +119,7 @@ class VaultRepo(context: Context) {
             val merged = when {
                 local == null -> remoteMeta
                 remoteMeta == null -> local
-                remoteMeta.adminId != local.adminId -> remoteMeta   // Drive's vault is the real one
+                !remoteMeta.sameVault(local) -> remoteMeta          // a different vault: Drive's is the real one
                 else -> local.merge(remoteMeta)
             }
             if (merged != null) {

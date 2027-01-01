@@ -190,7 +190,8 @@ fun VaultRoot(onBack: () -> Unit) {
                 }
             } ?: run { route() }
             VPage.Admin -> session?.let { s ->
-                AdminPage(meta!!, s, repo, onBack = { page = VPage.Entries }, onChanged = { meta = repo.meta(); syncNow() })
+                AdminPage(meta!!, s, repo, onBack = { page = VPage.Entries }, onChanged = { meta = repo.meta(); syncNow() },
+                    onNoLongerAdmin = { me -> session = me to s.second; meta = repo.meta(); page = VPage.Entries; syncNow() })
             } ?: run { route() }
         }
     }
@@ -689,12 +690,30 @@ private fun EditEntryPage(e: VaultEntry?, usedLabels: List<String>, onCancel: ()
 // ------------------------------------------------------------------ admin
 
 @Composable
-private fun AdminPage(meta: VaultMeta, s: Pair<VaultProfile, ByteArray>, repo: VaultRepo, onBack: () -> Unit, onChanged: () -> Unit) {
+private fun AdminPage(meta: VaultMeta, s: Pair<VaultProfile, ByteArray>, repo: VaultRepo, onBack: () -> Unit, onChanged: () -> Unit,
+                      onNoLongerAdmin: (VaultProfile) -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var resetFor by remember { mutableStateOf<VaultProfile?>(null) }
     var deleteFor by remember { mutableStateOf<VaultProfile?>(null) }
     var showCode by remember { mutableStateOf(false) }
+    var makeAdmin by remember { mutableStateOf<VaultProfile?>(null) }
+    var handedOver by remember { mutableStateOf<Pair<VaultProfile, String>?>(null) }
+    handedOver?.let { (target, code) ->
+        VaultScaffold("${target.name} is now admin", null) { pad ->
+            Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                InfoBox("${target.name} should write this new admin recovery code on paper now. It's shown only once. " +
+                    "The old recovery code no longer works.", WarnFg)
+                CodeCard("${target.name}'s admin recovery code", code, "Only needed if ${target.name} forgets their own passcode.")
+                Button(onClick = { onNoLongerAdmin(repo.meta()!!.live.first { it.id == s.first.id }) }, modifier = Modifier.fillMaxWidth().height(54.dp),
+                    shape = RoundedCornerShape(14.dp), colors = ButtonDefaults.buttonColors(containerColor = VaultInk)) {
+                    Text("Written down – done", fontSize = 16.sp)
+                }
+            }
+        }
+        return
+    }
     resetFor?.let { target ->
         SetPinPage("New passcode for ${target.name}", onCancel = { resetFor = null }) { pin ->
             scope.launch {
@@ -723,6 +742,7 @@ private fun AdminPage(meta: VaultMeta, s: Pair<VaultProfile, ByteArray>, repo: V
                             OutlinedButton(onClick = { resetFor = p }, Modifier.weight(1f)) { Text("Reset passcode") }
                             OutlinedButton(onClick = { deleteFor = p }, Modifier.weight(1f)) { Text("Delete", color = Color.Red) }
                         }
+                        OutlinedButton(onClick = { makeAdmin = p }, Modifier.fillMaxWidth()) { Text("👑  Make ${p.name} the admin") }
                     }
                 }
             }
@@ -733,6 +753,20 @@ private fun AdminPage(meta: VaultMeta, s: Pair<VaultProfile, ByteArray>, repo: V
             if (showCode) CodeCard("Pairing code", formatCode(repo.familyCode() ?: ""), "Type this once on a new phone: Vault → Pair this phone.")
             else OutlinedButton(onClick = { showCode = true }, Modifier.fillMaxWidth()) { Text("Show pairing code") }
         }
+    }
+    makeAdmin?.let { p ->
+        AlertDialog(onDismissRequest = { makeAdmin = null }, title = { Text("Make ${p.name} the admin?") },
+            text = { Text("${p.name} will be able to reset passcodes and will get a new recovery code. " +
+                "You become a normal profile (${p.name} can reset your passcode). Nobody's passwords change.") },
+            confirmButton = { TextButton(onClick = {
+                makeAdmin = null
+                scope.launch {
+                    val res = withContext(Dispatchers.Default) { runCatching { meta.transferAdmin(s.second, p) } }
+                    res.onSuccess { t -> repo.saveMeta(t.meta); handedOver = p to t.recoveryCode }
+                        .onFailure { toast(ctx, "Couldn't change admin: ${it.message}") }
+                }
+            }) { Text("Make admin") } },
+            dismissButton = { TextButton(onClick = { makeAdmin = null }) { Text("Cancel") } })
     }
     deleteFor?.let { p ->
         AlertDialog(onDismissRequest = { deleteFor = null }, title = { Text("Delete ${p.name}'s profile?") },

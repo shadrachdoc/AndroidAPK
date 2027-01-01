@@ -72,4 +72,32 @@ class VaultTest {
         assertTrue(p.any { it.isLowerCase() } && p.any { it.isUpperCase() } && p.any { it.isDigit() } && p.any { !it.isLetterOrDigit() })
         assertNotEquals(p, VaultBlob.generate(16))
     }
+
+    @Test fun adminCanBeHandedOverWithoutLosingAnything() {
+        // Doris set it up (admin); Shadrach added his profile afterwards
+        val c = VaultMeta.create("Doris", "246810")
+        val (shad, sVk) = c.meta.newProfile("Shadrach", "135790", c.familyCode)
+        val before = c.meta.withProfile(shad)
+        val dorisBlob = VaultBlob.seal(c.admin.id, c.vk, listOf(VaultEntry("d", "Bank", "HSBC", "doris", "hsbc1")))
+        val t = before.transferAdmin(c.vk, shad)
+        val after = t.meta
+        assertEquals(shad.id, after.adminId)
+        assertTrue(after.live.first { it.id == shad.id }.admin)
+        assertFalse(after.live.first { it.id == c.admin.id }.admin)
+        // both still unlock with their own passcodes
+        assertArrayEquals(sVk, after.unlock(after.live.first { it.id == shad.id }, "135790", c.familyCode))
+        assertArrayEquals(c.vk, after.unlock(after.live.first { it.id == c.admin.id }, "246810", c.familyCode))
+        // new admin can reset Doris and her passwords survive
+        val dVk = after.adminRecover(sVk, after.live.first { it.id == c.admin.id })
+        assertEquals("hsbc1", VaultBlob.open(dVk, dorisBlob).single().password)
+        // old admin key no longer opens the admin key; new recovery code works, old one doesn't
+        assertThrows(Exception::class.java) { after.adminRecover(c.vk, after.live.first { it.id == shad.id }) }
+        assertArrayEquals(sVk, after.recoverAdmin(t.recoveryCode))
+        assertNull(after.recoverAdmin(c.recoveryCode))
+        // a phone still holding the old copy syncs: the handover wins, and it survives a JSON round trip
+        val merged = VaultMeta.from(before.toJson()).merge(VaultMeta.from(after.toJson()))
+        assertEquals(shad.id, merged.adminId)
+        assertEquals(shad.id, after.merge(before).adminId)
+        assertTrue(merged.live.first { it.id == shad.id }.admin)
+    }
 }
