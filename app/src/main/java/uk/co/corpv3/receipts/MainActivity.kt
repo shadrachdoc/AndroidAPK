@@ -346,14 +346,15 @@ fun App() {
                         cardDraft = null
                         cardOpen = saved
                         screen = Screen.CARD_DETAIL
-                    })
+                    },
+                    onOpenExisting = { e -> d.pdf?.takeIf { d.old == null }?.delete(); cardDraft = null; cardOpen = e; screen = Screen.CARD_DETAIL })
             } ?: run { screen = Screen.CARDS }
             Screen.CLEANUP -> CleanupScreen(store, onBack = { screen = Screen.SETTINGS })
             Screen.VAULT -> VaultRoot(onBack = { screen = Screen.HOME })
             Screen.EDIT -> {
                 val d = draft; val r = editing
                 if (d == null || r == null) screen = Screen.HOME
-                else ConfirmScreen(d, editMode = true,
+                else ConfirmScreen(d, editMode = true, excludeRel = r.rel,
                     onCancel = { draft = null; editing = null; screen = Screen.HOME },
                     onSave = { final, _ ->
                         val amount = final.amount.replace(',', '.').replace("£", "").trim().ifBlank { "0" }.toBigDecimal()
@@ -614,6 +615,18 @@ fun BigButton(stream: Stream, emoji: String, modifier: Modifier, onClick: () -> 
     }
 }
 
+/** Orange "already added?" warning shown above the Save button. */
+@Composable
+fun DuplicateBox(title: String, lines: List<String>, hint: String, action: (@Composable () -> Unit)? = null) {
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(WarnBg)
+        .border(2.dp, WarnFg, RoundedCornerShape(12.dp)).padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("⚠️  $title", color = WarnFg, fontWeight = FontWeight.Bold)
+        lines.forEach { Text("• $it", fontSize = 14.sp) }
+        Text(hint, fontSize = 13.sp, color = Color.DarkGray)
+        action?.invoke()
+    }
+}
+
 @Composable
 fun FilterPill(label: String, color: Color, selected: Boolean, onClick: () -> Unit) {
     Box(Modifier.height(38.dp).clip(RoundedCornerShape(19.dp))
@@ -648,8 +661,10 @@ fun ReceiptRow(r: Receipt, onOpen: () -> Unit, onEdit: () -> Unit, onDelete: () 
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ConfirmScreen(d: Draft, editMode: Boolean = false, onCancel: () -> Unit, onSave: (Draft, Boolean) -> Unit) {
+fun ConfirmScreen(d: Draft, editMode: Boolean = false, excludeRel: String? = null,
+                  onCancel: () -> Unit, onSave: (Draft, Boolean) -> Unit) {
     val ctx = LocalContext.current
+    val existing = remember { Store(ctx).all() }
     var stream by remember { mutableStateOf(d.stream) }
     var date by remember { mutableStateOf(d.date) }
     var dateTouched by remember { mutableStateOf(false) }
@@ -710,11 +725,16 @@ fun ConfirmScreen(d: Draft, editMode: Boolean = false, onCancel: () -> Unit, onS
 
             Text("File name: $fileName", fontSize = 13.sp, color = Color.Gray)
 
+            val dupes = Duplicates.receipts(existing, date, amountValue, shop, excludeRel)
+            if (dupes.isNotEmpty()) DuplicateBox("Looks like this receipt is already added",
+                dupes.take(3).map { r -> "${r.date.format(DateTimeFormatter.ofPattern("dd MMM yyyy", Locale.UK))} · ${r.shop} · £${ReceiptName.amountText(r.amount)} · ${r.stream.title}" },
+                if (editMode) "Check it isn't the same receipt, then save." else "If it's the same receipt, tap Discard. If it's a different one, save anyway.")
+
             val canSave = amountOk && shopOk
             Button(onClick = { onSave(d.copy(stream = stream, date = date, shop = shop.trim(), amount = amount), false) },
                 enabled = canSave, modifier = Modifier.fillMaxWidth().height(58.dp), shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = stream.color())) {
-                Text("✔  Save", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                Text(if (dupes.isNotEmpty()) "Save anyway" else "✔  Save", fontSize = 19.sp, fontWeight = FontWeight.Bold)
             }
             if (!editMode) OutlinedButton(onClick = { onSave(d.copy(stream = stream, date = date, shop = shop.trim(), amount = amount), true) },
                 enabled = canSave, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(14.dp)) {

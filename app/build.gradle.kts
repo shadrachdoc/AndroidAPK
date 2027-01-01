@@ -12,8 +12,8 @@ android {
         applicationId = "uk.co.corpv3.receipts"
         minSdk = 26          // Android 8.0+ : Pixel 2 onwards and almost every phone in use
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.6"
+        versionCode = 8
+        versionName = "1.7"
         // Real phones only (all Pixels and ~all Android phones are ARM) - keeps the APK small
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }

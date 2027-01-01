@@ -174,7 +174,8 @@ fun VaultRoot(onBack: () -> Unit) {
                     onDelete = { repo.remove(s.first.id, s.second, p.e); page = VPage.Entries; syncNow() })
             } ?: run { route() }
             is VPage.Edit -> session?.let { s ->
-                EditEntryPage(p.e, repo.entries(s.first.id, s.second).filter { !it.deleted }.map { it.label },
+                EditEntryPage(p.e, repo.entries(s.first.id, s.second).filter { !it.deleted },
+                    onOpenExisting = { page = VPage.View(it) },
                     onCancel = { page = if (p.e == null) VPage.Entries else VPage.View(p.e) }) { e ->
                     repo.upsert(s.first.id, s.second, e); page = VPage.View(e); syncNow()
                 }
@@ -639,7 +640,9 @@ private fun SecretRow(label: String, value: String, hidden: Boolean, onToggle: (
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun EditEntryPage(e: VaultEntry?, usedLabels: List<String>, onCancel: () -> Unit, onSave: (VaultEntry) -> Unit) {
+private fun EditEntryPage(e: VaultEntry?, existing: List<VaultEntry>, onOpenExisting: (VaultEntry) -> Unit,
+                          onCancel: () -> Unit, onSave: (VaultEntry) -> Unit) {
+    val usedLabels = existing.map { it.label }
     var label by remember { mutableStateOf(e?.label ?: "Gmail") }
     var title by remember { mutableStateOf(e?.title ?: "") }
     var username by remember { mutableStateOf(e?.username ?: "") }
@@ -671,12 +674,18 @@ private fun EditEntryPage(e: VaultEntry?, usedLabels: List<String>, onCancel: ()
             OutlinedTextField(website, { website = it }, label = { Text("Website (optional)") }, singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), modifier = Modifier.fillMaxWidth())
             OutlinedTextField(note, { note = it }, label = { Text("Note (optional)") }, modifier = Modifier.fillMaxWidth(), minLines = 2)
+            val dupes = Duplicates.passwords(existing, label, title.ifBlank { label }, username, e?.id)
+            if (dupes.isNotEmpty()) DuplicateBox("Already saved",
+                dupes.take(3).map { x -> "${VaultEntry.icon(x.label)} ${x.title} · ${x.username.ifBlank { "no username" }}" },
+                "Open it to change the password, or save this as a second entry anyway.") {
+                OutlinedButton(onClick = { onOpenExisting(dupes.first()) }, modifier = Modifier.fillMaxWidth()) { Text("Open existing") }
+            }
             Button(onClick = {
                 onSave(VaultEntry(e?.id ?: VaultCrypto.newId(), label, title.trim().ifBlank { label }, username.trim(), password,
                     website.trim(), note.trim()))
             }, enabled = password.isNotEmpty() || username.isNotBlank(), modifier = Modifier.fillMaxWidth().height(56.dp),
                 shape = RoundedCornerShape(14.dp), colors = ButtonDefaults.buttonColors(containerColor = VaultInk)) {
-                Text("✔  Save", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text(if (dupes.isNotEmpty()) "Save anyway" else "✔  Save", fontSize = 17.sp, fontWeight = FontWeight.Bold)
             }
         }
     }

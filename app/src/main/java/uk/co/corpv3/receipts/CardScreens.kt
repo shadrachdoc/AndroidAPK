@@ -363,7 +363,9 @@ private fun ActionTile(emoji: String, label: String, enabled: Boolean, modifier:
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun CardEditScreen(d: CardDraft, cards: CardStore, onCancel: () -> Unit, onSave: (Card, Boolean) -> Unit) {
+fun CardEditScreen(d: CardDraft, cards: CardStore, onCancel: () -> Unit, onSave: (Card, Boolean) -> Unit,
+                   onOpenExisting: (CardEntry) -> Unit = {}) {
+    val existing = remember { cards.all() }
     val c0 = d.card
     var number by remember { mutableStateOf(c0.number.toString()) }
     var label by remember { mutableStateOf(c0.label) }
@@ -382,7 +384,7 @@ fun CardEditScreen(d: CardDraft, cards: CardStore, onCancel: () -> Unit, onSave:
     val isNew = d.old == null
 
     val num = number.toIntOrNull()
-    val clash = num != null && cards.all().any { it.card.number == num && it.jsonRel != d.old?.jsonRel }
+    val clash = num != null && existing.any { it.card.number == num && it.jsonRel != d.old?.jsonRel }
     val canSave = num != null && num > 0 && !clash && (name.isNotBlank() || company.isNotBlank())
     fun build() = c0.copy(number = num ?: c0.number, label = label, name = name.trim(), title = title.trim(),
         company = company.trim(), mobile = mobile.trim(), phone = phone.trim(), email = email.trim(),
@@ -420,10 +422,19 @@ fun CardEditScreen(d: CardDraft, cards: CardStore, onCancel: () -> Unit, onSave:
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
             OutlinedTextField(address, { address = it }, label = { Text("Address") }, modifier = Modifier.fillMaxWidth(), minLines = 2)
             OutlinedTextField(note, { note = it }, label = { Text("Note (where you met, what about)") }, modifier = Modifier.fillMaxWidth())
+            val dupes = Duplicates.cards(existing, build(), d.old?.jsonRel)
+            if (dupes.isNotEmpty()) DuplicateBox("This person may already be in your cards",
+                dupes.take(3).map { e -> "${e.card.code} · ${e.card.sortName}" + (e.card.company.takeIf { it.isNotBlank() }?.let { " · $it" } ?: "") },
+                "Open the existing card to update it, or save this as a new card anyway.") {
+                OutlinedButton(onClick = { onOpenExisting(dupes.first()) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("Open ${dupes.first().card.code}")
+                }
+            }
             if (isNew) {
                 Button(onClick = { onSave(build(), true) }, enabled = canSave, modifier = Modifier.fillMaxWidth().height(56.dp),
                     shape = RoundedCornerShape(14.dp), colors = ButtonDefaults.buttonColors(containerColor = CardNavy)) {
-                    Text("✔  Save card + add to phone contacts", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    Text(if (dupes.isNotEmpty()) "Save as new card anyway + add to contacts" else "✔  Save card + add to phone contacts",
+                        fontSize = 16.sp, fontWeight = FontWeight.Bold)
                 }
                 OutlinedButton(onClick = { onSave(build(), false) }, enabled = canSave, modifier = Modifier.fillMaxWidth().height(50.dp),
                     shape = RoundedCornerShape(14.dp)) { Text("Save card only") }
