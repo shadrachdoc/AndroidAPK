@@ -9,7 +9,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -137,7 +137,7 @@ fun WideButton(stream: Stream, emoji: String, modifier: Modifier, onClick: () ->
     }
 }
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -153,7 +153,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-enum class Screen { HOME, CONFIRM, EDIT, REPORT, SETTINGS, CARDS, CARD_EDIT, CARD_DETAIL, CLEANUP }
+enum class Screen { HOME, CONFIRM, EDIT, REPORT, SETTINGS, CARDS, CARD_EDIT, CARD_DETAIL, CLEANUP, VAULT }
 
 data class Draft(
     val stream: Stream,
@@ -269,7 +269,7 @@ fun App() {
             }
     }
 
-    BackHandler(enabled = screen != Screen.HOME) {
+    BackHandler(enabled = screen != Screen.HOME && screen != Screen.VAULT) {
         screen = when (screen) {
             Screen.CARD_DETAIL -> Screen.CARDS
             Screen.CARD_EDIT -> if (cardOpen != null) Screen.CARD_DETAIL else cardsBack
@@ -286,6 +286,7 @@ fun App() {
                 onOpen = ::openReceipt,
                 onScanCard = { cardsBack = Screen.HOME; cardOpen = null; startCardScan() },
                 onCards = { screen = Screen.CARDS },
+                onVault = { screen = Screen.VAULT },
                 onEdit = { r0 ->
                     busy = if (r0.driveOnly) "Getting it from Drive…" else "Opening…"
                     scope.launch {
@@ -348,6 +349,7 @@ fun App() {
                     })
             } ?: run { screen = Screen.CARDS }
             Screen.CLEANUP -> CleanupScreen(store, onBack = { screen = Screen.SETTINGS })
+            Screen.VAULT -> VaultRoot(onBack = { screen = Screen.HOME })
             Screen.EDIT -> {
                 val d = draft; val r = editing
                 if (d == null || r == null) screen = Screen.HOME
@@ -444,7 +446,8 @@ fun loadPreview(ctx: Context, uri: Uri): Bitmap? = try {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(store: Store, onScan: (Stream) -> Unit, onReport: () -> Unit, onSettings: () -> Unit,
-               onEdit: (Receipt) -> Unit, onOpen: (Receipt) -> Unit, onScanCard: () -> Unit, onCards: () -> Unit) {
+               onEdit: (Receipt) -> Unit, onOpen: (Receipt) -> Unit, onScanCard: () -> Unit, onCards: () -> Unit,
+               onVault: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var receipts by remember { mutableStateOf(store.all()) }
@@ -510,6 +513,9 @@ fun HomeScreen(store: Store, onScan: (Stream) -> Unit, onReport: () -> Unit, onS
                     ColorButton("📇", "Scan card", "Visiting card → contact", CardNavy, Modifier.weight(1f), onScanCard)
                     ColorButton("🔤", "My cards", "A–Z index · $cardCount card${if (cardCount == 1) "" else "s"}", CardSlate, Modifier.weight(1f), onCards)
                 }
+            }
+            item {
+                ColorButton("🔐", "Password vault", "Private profiles · passcode + fingerprint", VaultInk, Modifier.fillMaxWidth(), onVault)
             }
             item {
                 Button(onClick = onReport, Modifier.fillMaxWidth().height(60.dp), shape = RoundedCornerShape(16.dp),

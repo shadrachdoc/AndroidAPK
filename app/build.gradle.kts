@@ -12,8 +12,8 @@ android {
         applicationId = "uk.co.corpv3.receipts"
         minSdk = 26          // Android 8.0+ : Pixel 2 onwards and almost every phone in use
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.4"
+        versionCode = 6
+        versionName = "1.5"
         // Real phones only (all Pixels and ~all Android phones are ARM) - keeps the APK small
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
@@ -68,6 +68,8 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.work:work-runtime-ktx:2.10.0")
+    implementation("androidx.biometric:biometric:1.1.0")
+    implementation("androidx.fragment:fragment-ktx:1.8.5")
 
     // Adobe-Scan-style capture: auto edge detection, crop, cleanup, multi-page PDF
     implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0")
