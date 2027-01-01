@@ -32,6 +32,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -75,6 +76,8 @@ val WarnFg = Color(0xFFB25A00)
 val OkGreen = Color(0xFF1B8A3A)
 val HomePurple = Color(0xFF7B3FC4)
 val SelfTeal = Color(0xFF00897B)
+val CardNavy = Color(0xFF0F3D57)
+val CardSlate = Color(0xFF2B5876)
 
 fun Stream.color() = when (this) {
     Stream.SCAN -> ScanBlue
@@ -102,6 +105,20 @@ fun StreamPicker(selected: Stream, onSelect: (Stream) -> Unit) {
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+fun ColorButton(emoji: String, title: String, subtitle: String, color: Color, modifier: Modifier, onClick: () -> Unit) {
+    Row(modifier.height(84.dp).clip(RoundedCornerShape(20.dp)).background(color)
+        .clickable(onClick = onClick).padding(horizontal = 14.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(emoji, fontSize = 30.sp)
+        Spacer(Modifier.width(10.dp))
+        Column {
+            Text(title, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold, lineHeight = 20.sp)
+            Text(subtitle, color = Color.White.copy(alpha = 0.9f), fontSize = 12.sp)
         }
     }
 }
@@ -136,7 +153,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-enum class Screen { HOME, CONFIRM, EDIT, REPORT, SETTINGS }
+enum class Screen { HOME, CONFIRM, EDIT, REPORT, SETTINGS, CARDS, CARD_EDIT, CARD_DETAIL, CLEANUP }
 
 data class Draft(
     val stream: Stream,
@@ -180,6 +197,47 @@ fun App() {
     var busy by remember { mutableStateOf<String?>(null) }
     var pendingStream by remember { mutableStateOf(Stream.SCAN) }
     var editing by remember { mutableStateOf<Receipt?>(null) }
+    val cardStore = remember { CardStore(ctx) }
+    var cardDraft by remember { mutableStateOf<CardDraft?>(null) }
+    var cardOpen by remember { mutableStateOf<CardEntry?>(null) }
+    var cardsBack by remember { mutableStateOf(Screen.HOME) }
+    fun client() = if (store.driveConfigured) DriveClient(store.driveUrl, store.driveKey) else null
+
+    val cardLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { res ->
+        if (res.resultCode != Activity.RESULT_OK) return@rememberLauncherForActivityResult
+        val result = GmsDocumentScanningResult.fromActivityResultIntent(res.data) ?: return@rememberLauncherForActivityResult
+        val pdfUri = result.pdf?.uri ?: return@rememberLauncherForActivityResult
+        val pages = result.pages?.map { it.imageUri } ?: emptyList()
+        busy = "Reading the card…"
+        scope.launch {
+            val d = withContext(Dispatchers.IO) { readCard(ctx, store, cardStore, pdfUri, pages) }
+            busy = null
+            cardDraft = d
+            screen = Screen.CARD_EDIT
+        }
+    }
+
+    fun startCardScan() {
+        val options = GmsDocumentScannerOptions.Builder()
+            .setGalleryImportAllowed(true)
+            .setPageLimit(2)   // front + back
+            .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG, GmsDocumentScannerOptions.RESULT_FORMAT_PDF)
+            .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL)
+            .build()
+        GmsDocumentScanning.getClient(options).getStartScanIntent(activity)
+            .addOnSuccessListener { sender -> cardLauncher.launch(IntentSenderRequest.Builder(sender).build()) }
+            .addOnFailureListener { toast(ctx, "Camera scanner isn't ready yet. Update Google Play services and try again.") }
+    }
+
+    fun openReceipt(r: Receipt) {
+        if (r.file != null) { openPdf(ctx, r.file); return }
+        busy = "Downloading from Drive…"
+        scope.launch {
+            val res = withContext(Dispatchers.IO) { runCatching { store.fileForViewing(r, client()) } }
+            busy = null
+            res.onSuccess { openPdf(ctx, it) }.onFailure { toast(ctx, "Couldn't open it: ${it.message} (are you online?)") }
+        }
+    }
 
     val scanLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { res ->
         if (res.resultCode != Activity.RESULT_OK) return@rememberLauncherForActivityResult
@@ -211,23 +269,85 @@ fun App() {
             }
     }
 
-    BackHandler(enabled = screen != Screen.HOME) { screen = Screen.HOME; draft = null; editing = null }
+    BackHandler(enabled = screen != Screen.HOME) {
+        screen = when (screen) {
+            Screen.CARD_DETAIL -> Screen.CARDS
+            Screen.CARD_EDIT -> if (cardOpen != null) Screen.CARD_DETAIL else cardsBack
+            Screen.CLEANUP -> Screen.SETTINGS
+            else -> Screen.HOME
+        }
+        draft = null; editing = null
+    }
 
     Box(Modifier.fillMaxSize()) {
         when (screen) {
             Screen.HOME -> HomeScreen(store, onScan = ::startScan,
                 onReport = { screen = Screen.REPORT }, onSettings = { screen = Screen.SETTINGS },
-                onEdit = { r ->
-                    busy = "Opening…"
+                onOpen = ::openReceipt,
+                onScanCard = { cardsBack = Screen.HOME; cardOpen = null; startCardScan() },
+                onCards = { screen = Screen.CARDS },
+                onEdit = { r0 ->
+                    busy = if (r0.driveOnly) "Getting it from Drive…" else "Opening…"
                     scope.launch {
-                        val prev = withContext(Dispatchers.IO) { pdfPreview(r.file) }
+                        val res = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val r = if (r0.driveOnly) {
+                                    val c = client() ?: error("Connect Google Drive first")
+                                    val f = store.bringHome(r0.rel, r0.remoteId ?: error("Not in Drive"), c)
+                                    r0.copy(file = f)
+                                } else r0
+                                r to pdfPreview(r.file!!)
+                            }
+                        }
                         busy = null
-                        editing = r
-                        draft = Draft(r.stream, r.file, prev, r.date, true, r.shop, true,
-                            ReceiptName.amountText(r.amount), true)
-                        screen = Screen.EDIT
+                        res.onSuccess { (r, prev) ->
+                            editing = r
+                            draft = Draft(r.stream, r.file!!, prev, r.date, true, r.shop, true,
+                                ReceiptName.amountText(r.amount), true)
+                            screen = Screen.EDIT
+                        }.onFailure { toast(ctx, "Couldn't open it for editing: ${it.message} (are you online?)") }
                     }
                 })
+            Screen.CARDS -> CardsScreen(cardStore, store,
+                onBack = { screen = Screen.HOME },
+                onScan = { cardsBack = Screen.CARDS; cardOpen = null; startCardScan() },
+                onOpen = { cardOpen = it; screen = Screen.CARD_DETAIL })
+            Screen.CARD_DETAIL -> cardOpen?.let { e ->
+                CardDetailScreen(e, cardStore, store,
+                    onBack = { screen = Screen.CARDS },
+                    onEdit = { entry ->
+                        busy = "Opening…"
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    val home = if (entry.json == null || (entry.pdf == null && entry.pdfRemoteId != null)) {
+                                        cardStore.bringHome(entry, client() ?: error("Connect Google Drive first"))
+                                    } else entry
+                                    CardDraft(home.card, home.pdf, home.pdf?.let { pdfPreview(it) }, home)
+                                }
+                            }
+                            busy = null
+                            res.onSuccess { cardDraft = it; screen = Screen.CARD_EDIT }
+                                .onFailure { toast(ctx, "Couldn't open it for editing: ${it.message} (are you online?)") }
+                        }
+                    },
+                    onDeleted = { cardOpen = null; screen = Screen.CARDS })
+            } ?: run { screen = Screen.CARDS }
+            Screen.CARD_EDIT -> cardDraft?.let { d ->
+                CardEditScreen(d, cardStore,
+                    onCancel = { cardDraft = null; screen = if (cardOpen != null) Screen.CARD_DETAIL else cardsBack },
+                    onSave = { card, addToContacts ->
+                        val saved = cardStore.save(card, if (d.old == null) d.pdf else null, d.old)
+                        if (d.old == null) d.pdf?.delete()
+                        UploadWorker.kick(ctx)
+                        toast(ctx, "Saved ${saved.card.code} · ${saved.card.sortName}")
+                        if (addToContacts) addToContacts(ctx, saved.card)
+                        cardDraft = null
+                        cardOpen = saved
+                        screen = Screen.CARD_DETAIL
+                    })
+            } ?: run { screen = Screen.CARDS }
+            Screen.CLEANUP -> CleanupScreen(store, onBack = { screen = Screen.SETTINGS })
             Screen.EDIT -> {
                 val d = draft; val r = editing
                 if (d == null || r == null) screen = Screen.HOME
@@ -256,7 +376,7 @@ fun App() {
                     })
             } ?: run { screen = Screen.HOME }
             Screen.REPORT -> ReportScreen(store, onBack = { screen = Screen.HOME })
-            Screen.SETTINGS -> SettingsScreen(store, onBack = { screen = Screen.HOME })
+            Screen.SETTINGS -> SettingsScreen(store, onBack = { screen = Screen.HOME }, onCleanup = { screen = Screen.CLEANUP })
         }
         busy?.let { msg ->
             Box(Modifier.fillMaxSize().background(Color(0x88000000)), contentAlignment = Alignment.Center) {
@@ -324,9 +444,34 @@ fun loadPreview(ctx: Context, uri: Uri): Bitmap? = try {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(store: Store, onScan: (Stream) -> Unit, onReport: () -> Unit, onSettings: () -> Unit,
-               onEdit: (Receipt) -> Unit) {
+               onEdit: (Receipt) -> Unit, onOpen: (Receipt) -> Unit, onScanCard: () -> Unit, onCards: () -> Unit) {
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     var receipts by remember { mutableStateOf(store.all()) }
+    var syncing by remember { mutableStateOf(false) }
+    var cardCount by remember { mutableStateOf(0) }
+    fun sync() {
+        if (!store.driveConfigured || syncing) return
+        syncing = true
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching { store.refreshRemote(DriveClient(store.driveUrl, store.driveKey)) }.isSuccess
+            }
+            syncing = false
+            receipts = store.all()
+            if (!ok) toast(ctx, "Couldn't reach Google Drive – showing the last list.")
+        }
+    }
+    // Light sync: refresh the Drive list now and every 2 minutes while the app is open.
+    LaunchedEffect(Unit) {
+        while (true) {
+            if (store.driveConfigured) withContext(Dispatchers.IO) {
+                runCatching { store.refreshRemote(DriveClient(store.driveUrl, store.driveKey)) }
+            }
+            delay(120_000)
+        }
+    }
+    LaunchedEffect(Unit) { while (true) { cardCount = withContext(Dispatchers.IO) { CardStore(ctx).all().size }; delay(5000) } }
     var toDelete by remember { mutableStateOf<Receipt?>(null) }
     var typeFilter by rememberSaveable { mutableStateOf<String?>(null) }      // Stream name, null = all
     var monthFilter by rememberSaveable { mutableStateOf<String?>(null) }     // "2026-01", null = all
@@ -361,6 +506,12 @@ fun HomeScreen(store: Store, onScan: (Stream) -> Unit, onReport: () -> Unit, onS
                 }
             }
             item {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    ColorButton("📇", "Scan card", "Visiting card → contact", CardNavy, Modifier.weight(1f), onScanCard)
+                    ColorButton("🔤", "My cards", "A–Z index · $cardCount card${if (cardCount == 1) "" else "s"}", CardSlate, Modifier.weight(1f), onCards)
+                }
+            }
+            item {
                 Button(onClick = onReport, Modifier.fillMaxWidth().height(60.dp), shape = RoundedCornerShape(16.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF14203C))) {
                     Text("📄  Reports", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
@@ -375,7 +526,16 @@ fun HomeScreen(store: Store, onScan: (Stream) -> Unit, onReport: () -> Unit, onS
                 Text(msg, color = fg, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
                     .background(bg).clickable(enabled = !store.driveConfigured) { onSettings() }.padding(12.dp))
             }
-            item { Text("My receipts", fontWeight = FontWeight.Bold, fontSize = 18.sp) }
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("My receipts", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    Spacer(Modifier.weight(1f))
+                    if (store.driveConfigured) {
+                        if (syncing) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                        else IconButton(onClick = { sync() }) { Icon(Icons.Default.Refresh, "Sync with Drive") }
+                    }
+                }
+            }
             item {
                 // Type filter
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -413,8 +573,8 @@ fun HomeScreen(store: Store, onScan: (Stream) -> Unit, onReport: () -> Unit, onS
             } else if (shown.isEmpty()) item {
                 Text("No receipts match these filters.", color = Color.Gray)
             }
-            items(shown, key = { it.file.absolutePath }) { r ->
-                ReceiptRow(r, onOpen = { openPdf(ctx, r.file) }, onEdit = { onEdit(r) }, onDelete = { toDelete = r })
+            items(shown, key = { it.rel }) { r ->
+                ReceiptRow(r, onOpen = { onOpen(r) }, onEdit = { onEdit(r) }, onDelete = { toDelete = r })
             }
         }
     }
@@ -422,7 +582,7 @@ fun HomeScreen(store: Store, onScan: (Stream) -> Unit, onReport: () -> Unit, onS
     toDelete?.let { r ->
         AlertDialog(onDismissRequest = { toDelete = null },
             title = { Text("Delete this receipt?") },
-            text = { Text("${r.file.nameWithoutExtension}\n\nIt will also be removed from Google Drive.") },
+            text = { Text("${r.name.removeSuffix(".pdf")}\n\nIt will be removed from Google Drive and from both phones.") },
             confirmButton = {
                 TextButton(onClick = {
                     toDelete = null
@@ -467,7 +627,8 @@ fun ReceiptRow(r: Receipt, onOpen: () -> Unit, onEdit: () -> Unit, onDelete: () 
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(r.shop, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text("${r.date.format(dmy)} · ${r.stream.title} · ${if (r.uploaded) "☁️ in Drive" else "⏳ waiting"}",
+                Text("${r.date.format(dmy)} · ${r.stream.title} · " +
+                    when { r.driveOnly -> "☁️ Drive only"; r.uploaded -> "☁️ in Drive"; else -> "⏳ waiting" },
                     fontSize = 13.sp, color = Color.Gray)
             }
             Text("£" + ReceiptName.amountText(r.amount), fontWeight = FontWeight.Bold, fontSize = 17.sp)
@@ -673,7 +834,7 @@ fun ReportScreen(store: Store, onBack: () -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsScreen(store: Store, onBack: () -> Unit) {
+fun SettingsScreen(store: Store, onBack: () -> Unit, onCleanup: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var url by remember { mutableStateOf(store.driveUrl) }
@@ -682,7 +843,7 @@ fun SettingsScreen(store: Store, onBack: () -> Unit) {
     var testing by remember { mutableStateOf(false) }
 
     Scaffold(topBar = {
-        TopAppBar(title = { Text("Google Drive") },
+        TopAppBar(title = { Text("Settings") },
             navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Back") } })
     }) { pad ->
         Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -709,6 +870,11 @@ fun SettingsScreen(store: Store, onBack: () -> Unit) {
                 Text(if (testing) "Testing…" else "Save & test connection", fontSize = 17.sp)
             }
             status?.let { Text(it, fontSize = 16.sp) }
+            Spacer(Modifier.height(4.dp))
+            OutlinedButton(onClick = onCleanup, modifier = Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(14.dp)) {
+                Text("🧹  Free up space on this phone", fontSize = 16.sp)
+            }
+            UpdateSection(store)
             Spacer(Modifier.height(8.dp))
             Text("One-time setup (on a computer)", fontWeight = FontWeight.Bold)
             Text(

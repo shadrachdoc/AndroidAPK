@@ -34,7 +34,7 @@ class UploadWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
         for (f in store.pending()) {
             try {
                 val folders = store.relPath(f).split('/').dropLast(1)   // [Scan, 2026-01]
-                val remoteName = client.upload(folders, f.name, f)
+                val remoteName = client.upload(folders, f.name, f, overwrite = f.name.endsWith(".json"))
                 var local = f
                 if (remoteName != f.name) {
                     // Keep the same name as Drive so reports never double count.
@@ -46,6 +46,7 @@ class UploadWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
                 failed = true
             }
         }
+        try { store.refreshRemote(client) } catch (_: Exception) { }
         if (failed) Result.retry() else Result.success()
     }
 

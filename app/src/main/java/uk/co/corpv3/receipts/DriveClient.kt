@@ -61,9 +61,10 @@ class DriveClient(private val url: String, private val key: String) {
     /** Returns the name the file got in Drive (may get _2 if the other phone used the same name). */
     fun upload(path: List<String>, name: String, file: File, overwrite: Boolean = false): String {
         val data = Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
+        val mime = if (name.endsWith(".json")) "application/json" else "application/pdf"
         val r = call(
             JSONObject().put("action", "upload").put("path", JSONArray(path)).put("name", name)
-                .put("data", data).put("mime", "application/pdf").put("overwrite", overwrite)
+                .put("data", data).put("mime", mime).put("overwrite", overwrite)
         )
         return r.optString("name", name)
     }
@@ -82,7 +83,69 @@ class DriveClient(private val url: String, private val key: String) {
         dest.writeBytes(Base64.decode(r.getString("data"), Base64.DEFAULT))
     }
 
+    /** Light sync: every file path in the shared folder (card details come with their text). */
+    fun tree(): List<RemoteEntry> {
+        val arr = call(JSONObject().put("action", "tree")).optJSONArray("files") ?: return emptyList()
+        return (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            RemoteEntry(o.getString("p"), o.getString("id"), o.optLong("size"),
+                if (o.has("text")) o.getString("text") else null)
+        }
+    }
+
+    data class AppInfo(val code: Int, val version: String, val id: String, val name: String, val size: Long)
+
+    /** Newest app version saved in Drive › CorpV3 Receipts › App, or null. */
+    fun appInfo(): AppInfo? {
+        val r = call(JSONObject().put("action", "appinfo"))
+        if (!r.optBoolean("found")) return null
+        return AppInfo(r.getInt("code"), r.getString("version"), r.getString("id"), r.getString("name"), r.optLong("size"))
+    }
+
     fun trash(path: List<String>, name: String) {
         call(JSONObject().put("action", "trash").put("path", JSONArray(path)).put("name", name))
+    }
+
+    companion object {
+        /** Big files (app updates) come straight from Drive's download link, with progress 0..1. */
+        fun downloadShared(id: String, dest: File, expectedSize: Long, progress: (Float) -> Unit) {
+            val urls = listOf(
+                "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t",
+                "https://drive.google.com/uc?export=download&confirm=t&id=$id",
+            )
+            var last: Exception? = null
+            for (u in urls) {
+                try {
+                    var conn = URL(u).openConnection() as HttpURLConnection
+                    conn.connectTimeout = 20_000; conn.readTimeout = 60_000
+                    var hops = 0
+                    while (conn.responseCode in 300..399 && hops < 6) {
+                        val loc = conn.getHeaderField("Location") ?: break
+                        conn.disconnect()
+                        conn = URL(URL(u), loc).openConnection() as HttpURLConnection
+                        conn.connectTimeout = 20_000; conn.readTimeout = 60_000
+                        hops++
+                    }
+                    if (conn.responseCode != 200) throw IOException("Download failed (${conn.responseCode})")
+                    if (conn.contentType?.startsWith("text/html") == true) throw IOException("Drive didn't allow the download")
+                    dest.parentFile?.mkdirs()
+                    var got = 0L
+                    conn.inputStream.use { inp ->
+                        dest.outputStream().use { out ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val n = inp.read(buf); if (n < 0) break
+                                out.write(buf, 0, n); got += n
+                                if (expectedSize > 0) progress((got.toFloat() / expectedSize).coerceAtMost(1f))
+                            }
+                        }
+                    }
+                    conn.disconnect()
+                    if (expectedSize > 0 && got != expectedSize) throw IOException("Download incomplete ($got of $expectedSize bytes)")
+                    return
+                } catch (e: Exception) { last = e; dest.delete() }
+            }
+            throw IOException(last?.message ?: "Download failed")
+        }
     }
 }
