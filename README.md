@@ -17,6 +17,21 @@ Reports merge every receipt for the period (from both phones) into one PDF with 
 `google-apps-script/Code.gs` – paste into script.google.com on the company account, set `KEY`,
 Deploy → Web app (Execute as: Me, Access: Anyone). Put the `/exec` URL + key in the app's ⚙️ settings.
 
+## Business cards
+**Scan card** reads name, title, company, phones, email, website and address; each card gets a number (CARD-0001)
+and a label. **My cards** has an A–Z index, search, label filters, Call / WhatsApp / Email / Website, add to phone
+contacts, and export (card index PDF or .vcf). Stored in Drive under `CorpV3 Receipts/Cards/<label>/`.
+
+## Sync, space and updates
+- **Light sync:** both phones list every receipt and card from the Drive file list (text only, no downloads).
+- **Free up space** (Settings): remove this phone's copies by year / month / type – only files confirmed in Drive.
+- **Upgrade** (Settings): installs the newest APK from `CorpV3 Receipts/App/CorpV3-Receipts-v<version>-<code>.apk`.
+  Publish one with: `python3 tools/upload_apk.py <script-url> <key> app-release.apk CorpV3-Receipts-v1.5-6.apk`
+
+## Tests
+- `./gradlew testDebugUnitTest` – receipt and card readers, Drive client.
+- `node google-apps-script/test-simulated-drive.js google-apps-script/Code.gs` – the Drive script against a simulated Drive.
+
 ## Build
 ```
 ./gradlew testDebugUnitTest assembleRelease   # APK: app/build/outputs/apk/release/app-release.apk
